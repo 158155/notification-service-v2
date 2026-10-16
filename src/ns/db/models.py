@@ -1,0 +1,254 @@
+from __future__ import annotations
+
+import enum
+from datetime import datetime
+
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    DateTime,
+    Enum,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+)
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from ns.db.base import Base
+
+
+# ----Enums----
+class NotificationStatus(enum.StrEnum):
+    """Статусы уведомлений на уровне событий"""
+
+    PENDING = "pending"  # Создано, не разложено по каналам
+    FANOUT_DONE = "fanout_done"  # Разложено по каналам
+    DELIVERED = "delivered"  # Хотя бы один канал подтвердил приём шлюзом
+    FAILED = "failed"  # Все каналы исчерпали попытки
+
+
+class DeliveryChannel(enum.StrEnum):
+    """Каналы доставки уведомления"""
+
+    PUSH_ANDROID = "push_android"
+    PUSH_IOS = "push_ios"
+    SMS = "sms"
+
+
+class DeliveryStatus(enum.StrEnum):
+    """Статус конкретной попытки доставки"""
+
+    PENDING = "pending"  # Создано, ждет воркер
+    PROVIDER_ACCEPTED = "provider_accepted"  # Шлюз вернул 200
+    CLIENT_ACKED = "client_acked"  # Клиент пдтвердил получение
+    FAILED = "failed"  # Исчерпаны попытки
+    SKIPPED = "skipped"  # Канал отключен / нет клиента
+
+
+class DevicePlatform(enum.StrEnum):
+    ANDROID = "android"
+    IOS = "ios"
+
+
+def sa_enum(python_enum: type[enum.Enum], *, name: str) -> Enum:
+    """Enum-колонка, которая хранит в БД значение (value), а не имя члена.
+
+    По умолчанию SQLAlchemy пишет .name — в Postgres попало бы "PUSH_ANDROID".
+    Со values_callable кладётся "push_android", то же самое, что в API
+    и в routing_rules.yaml.
+    """
+    return Enum(
+        python_enum,
+        name=name,
+        values_callable=lambda members: [m.value for m in members],
+    )
+
+
+# ----Models----
+class Notification(Base):
+    """Событие уведомления. Одна запись - одно "что случилось"."""
+
+    __tablename__ = "notifications"
+
+    id: Mapped[str] = mapped_column(String(26), primary_key=True)  # ULID
+    user_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    payload: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    priority: Mapped[str] = mapped_column(String(16), nullable=False, default="normal")
+    status: Mapped[NotificationStatus] = mapped_column(
+        sa_enum(NotificationStatus, name="notification_status"),
+        nullable=False,
+        default=NotificationStatus.PENDING,
+        index=True,
+    )
+    ttl_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=60)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), index=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    deliveries: Mapped[list[NotificationDelivery]] = relationship(
+        back_populates="notification",
+        cascade="all, delete-orphan",
+        lazy="selectin",
+    )
+
+    __table_args__ = (
+        # Для запросов "что нового у пользователя за послендние N минут"
+        Index("ix_notifications_user_id_created_at", user_id, created_at),
+    )
+
+    def __repr__(self) -> str:
+        return (
+            f"<Notification id={self.id} user_id={self.user_id} "
+            f"event_type={self.event_type} status={self.status.value}>"
+        )
+
+
+class NotificationDelivery(Base):
+    """Попытка доставки уведомления по конкретному каналу.
+    Одно Notification может иметь несколько Delivery - по одной на каждый канал/устройство"""
+
+    __tablename__ = "notification_deliveries"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    notification_id: Mapped[str] = mapped_column(
+        String(26),
+        ForeignKey("notifications.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    channel: Mapped[DeliveryChannel] = mapped_column(
+        sa_enum(DeliveryChannel, name="delivery_channel"),
+        nullable=False,
+    )
+    device_id: Mapped[int | None] = mapped_column(
+        BigInteger,
+        ForeignKey("devices.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    status: Mapped[DeliveryStatus] = mapped_column(
+        sa_enum(DeliveryStatus, name="delivery_status"),
+        nullable=False,
+        default=DeliveryStatus.PENDING,
+        index=True,
+    )
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    provider_message_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    __table_args__ = (
+        # Идемпотентность fanout: один конвейер (канал + устройство) на уведомление.
+        # Без этого повторный fanout (redelivery из RabbitMQ, реконнект консьюмера,
+        # рестарт воркера на середине) создаст дубли и юзер получит два уведомления.
+        #
+        # coalesce обязателен: у SMS device_id IS NULL, а Postgres считает NULL-ы
+        # в unique-индексе попарно различными, и дубли прошли бы. 0 - заведомо
+        # несуществующий id, реальные начинаются с 1.
+        Index(
+            "uq_notification_deliveries_target",
+            notification_id,
+            func.coalesce(device_id, 0),
+            channel,
+            unique=True,
+        ),
+        # Разбор доставок по устройству при инвалидации push-токена.
+        # Покрывается уникальным индексом только для запросов с notification_id.
+        Index("ix_notification_deliveries_device_id", device_id),
+    )
+
+    notification: Mapped[Notification] = relationship(
+        back_populates="deliveries",
+    )
+    device: Mapped[Device | None] = relationship(
+        back_populates="deliveries",
+    )
+
+    def __repr__(self) -> str:
+        return (
+            f"<NotificationDelivery id={self.id} notif={self.notification_id} "
+            f"channel={self.channel.value} status={self.status.value} attemps={self.attempts}>"
+        )
+
+
+class Device(Base):
+    """Устройство пользователя с push токеном"""
+
+    __tablename__ = "devices"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
+    platform: Mapped[DevicePlatform] = mapped_column(
+        sa_enum(DevicePlatform, name="device_platform"),
+        nullable=False,
+    )
+    push_token: Mapped[str] = mapped_column(Text, nullable=False)
+    app_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, index=True)
+    last_seen_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+    deliveries: Mapped[list[NotificationDelivery]] = relationship(back_populates="device")
+
+    __table_args__ = (
+        # Токен уникальный для пользователя и устройства
+        UniqueConstraint("user_id", "push_token", name="uq_devices_user_token"),
+    )
+
+    def __repr__(self) -> str:
+        return (
+            f"<Device id={self.id} user_id={self.user_id} "
+            f"platform={self.platform.value} active={self.is_active}>"
+        )
+
+
+class UserChannelPreference(Base):
+    """Настройки каналов пользователя вкл/выкл"""
+
+    __tablename__ = "user_channel_preferences"
+
+    user_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    channel: Mapped[DeliveryChannel] = mapped_column(
+        sa_enum(DeliveryChannel, name="delivery_channel"),
+        primary_key=True,
+    )
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    def __repr__(self) -> str:
+        return (
+            f"<UserChannelPreference user_id={self.user_id} "
+            f"channel={self.channel.value} enabled={self.enabled}>"
+        )
