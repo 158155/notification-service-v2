@@ -18,7 +18,7 @@ def create_engine(settings: Settings | None = None) -> AsyncEngine:
     s = settings or get_settings()
     return create_async_engine(
         s.postgres_dsn,
-        echo=s.app_debug,
+        echo=s.sql_echo,
         pool_size=s.db_pool_size,
         max_overflow=s.db_max_overflow,
         pool_timeout=s.db_pool_timeout_seconds,
