@@ -32,9 +32,15 @@ class Settings(BaseSettings):
 
     # ----Redis----
     redis_url: str
+    redis_max_connections: int = 50
+    redis_connect_timeout_seconds: float = 5.0
+    redis_socket_timeout_seconds: float = 5.0
+    redis_health_check_interval_seconds: int = 30
 
     # ----RabbitMQ----
     rabbitmq_url: str
+    rabbitmq_reconnect_interval_seconds: int = 5
+    rabbitmq_graceful_timeout_seconds: int = 15
 
     # ----Auth----
     internal_api_secret: str
