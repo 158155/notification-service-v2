@@ -1,6 +1,6 @@
 from functools import lru_cache
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
@@ -18,13 +18,17 @@ class Settings(BaseSettings):
     app_name: str = "notification-service"
     app_env: str = "dev"  # Можно добвать Literal["dev", "prod"]
     app_debug: bool = True
-    log_level: str = "INFO"
 
     # ----База данных----
     postgres_dsn: str
     db_pool_size: int = 10
     db_max_overflow: int = 20
     db_pool_timeout_seconds: int = 30
+
+    # Logging
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
+    log_format: Literal["console", "json"] = "json"
+    sql_echo: bool = False
 
     # ----Redis----
     redis_url: str
