@@ -6,6 +6,7 @@ from datetime import datetime
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    Computed,
     DateTime,
     Enum,
     ForeignKey,
@@ -15,6 +16,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -87,6 +89,26 @@ class Notification(Base):
         index=True,
     )
     ttl_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=60)
+    # Вычисляемая на стороне БД: не может разойтись с created_at + ttl_seconds.
+    # Именно из-за неё ttl_seconds можно хранить относительным значением —
+    # воркеру не нужно считать now() - created_at > ttl_seconds самому,
+    # такая арифметика не индексируется и расходится между репликами из-за skew часов.
+    #
+    # Выражение обязано быть IMMUTABLE, иначе Postgres его отвергнет:
+    #   make_interval()                        — STABLE, отвергается
+    #   created_at + ttl * interval            — STABLE: timestamptz + interval
+    #                                            зависит от TimeZone сессии (DST)
+    # AT TIME ZONE 'UTC' с константой — IMMUTABLE, и результат не зависит от
+    # таймзоны сессии.
+    expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        Computed(
+            "(created_at AT TIME ZONE 'UTC' + ttl_seconds * INTERVAL '1 second')"
+            " AT TIME ZONE 'UTC'",
+            persisted=True,
+        ),
+        nullable=False,
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now(), index=True
     )
@@ -104,8 +126,16 @@ class Notification(Base):
     )
 
     __table_args__ = (
-        # Для запросов "что нового у пользователя за послендние N минут"
+        # Для запросов "что нового у пользователя за последние N минут"
         Index("ix_notifications_user_id_created_at", user_id, created_at),
+        # Очистка протухших. Частичный: терминальные статусы в выборку не попадают,
+        # а именно их будет большинство. Литералы обязаны совпадать со значениями
+        # sa_enum (values_callable пишет value, а не name).
+        Index(
+            "ix_notifications_expires_at",
+            expires_at,
+            postgresql_where=text("status IN ('pending', 'fanout_done')"),
+        ),
     )
 
     def __repr__(self) -> str:
@@ -143,6 +173,17 @@ class NotificationDelivery(Base):
         index=True,
     )
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # Когда воркер может забрать доставку в работу. server_default = now() делает
+    # новую строку сразу eligible; после неудачной попытки воркер выставляет
+    # now() + retry_delays_seconds[attempts].
+    #
+    # Без этой колонки claim-запрос вынужден считать now() - updated_at в коде,
+    # что не индексируется и ломается на Core-обновлениях (onupdate там не срабатывает).
+    next_attempt_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     provider_message_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -175,6 +216,14 @@ class NotificationDelivery(Base):
         # Разбор доставок по устройству при инвалидации push-токена.
         # Покрывается уникальным индексом только для запросов с notification_id.
         Index("ix_notification_deliveries_device_id", device_id),
+        # Claim-запрос воркера: status='pending' AND next_attempt_at <= now().
+        # Частичный индекс держится только на незавершённых строках, поэтому
+        # остаётся маленьким по мере накопления истории доставок.
+        Index(
+            "ix_notification_deliveries_due",
+            next_attempt_at,
+            postgresql_where=text("status = 'pending'"),
+        ),
     )
 
     notification: Mapped[Notification] = relationship(
