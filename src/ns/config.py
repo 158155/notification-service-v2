@@ -1,8 +1,9 @@
 from functools import lru_cache
 from pathlib import Path
+from typing import Annotated
 
 from pydantic import Field, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
 class Settings(BaseSettings):
@@ -21,6 +22,9 @@ class Settings(BaseSettings):
 
     # ----База данных----
     postgres_dsn: str
+    db_pool_size: int = 10
+    db_max_overflow: int = 20
+    db_pool_timeout_seconds: int = 30
 
     # ----Redis----
     redis_url: str
@@ -44,7 +48,9 @@ class Settings(BaseSettings):
     gateway_sms_latency_seconds: float = 0.1
 
     # -----Retry / backoff----
-    retry_delays_seconds: list[int] = Field(default_factory=lambda: [5, 15, 60])
+    retry_delays_seconds: Annotated[list[int], NoDecode] = Field(
+        default_factory=lambda: [5, 15, 60]
+    )
     max_retry_attempts: int = 3
 
     @field_validator("retry_delays_seconds", mode="before")
