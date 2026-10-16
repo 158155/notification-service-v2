@@ -80,6 +80,16 @@ class Notification(Base):
     id: Mapped[str] = mapped_column(String(26), primary_key=True)  # ULID
     user_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
     event_type: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    # Ключ идемпотентности от клиента. Уникальный индекс делает БД границей
+    # корректности: повторный POST с тем же ключом обязан упереться в
+    # ON CONFLICT, а не положить второе уведомление.
+    # Redis SET NX — ускорение, а не гарантия: при потере кэша защита держится
+    # только на этом ограничении.
+    #
+    # Nullable намеренно: Postgres считает NULL-ы в unique-индексе попарно
+    # различными, поэтому уведомления без ключа не конфликтуют друг с другом,
+    # а с ключом — защищены.
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
     payload: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
     priority: Mapped[str] = mapped_column(String(16), nullable=False, default="normal")
     status: Mapped[NotificationStatus] = mapped_column(
@@ -128,6 +138,7 @@ class Notification(Base):
     __table_args__ = (
         # Для запросов "что нового у пользователя за последние N минут"
         Index("ix_notifications_user_id_created_at", user_id, created_at),
+        UniqueConstraint("idempotency_key", name="uq_notifications_idempotency_key"),
         # Очистка протухших. Частичный: терминальные статусы в выборку не попадают,
         # а именно их будет большинство. Литералы обязаны совпадать со значениями
         # sa_enum (values_callable пишет value, а не name).
