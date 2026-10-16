@@ -52,10 +52,12 @@ class Settings(BaseSettings):
     gateway_sms_latency_seconds: float = 0.1
 
     # -----Retry / backoff----
+    # Единственный источник истины: список задержек. Число попыток выводится
+    # из его длины (max_retry_attempts), держать второе поле отдельно нельзя —
+    # они разъедутся, и в коде появится delays[min(attempts, len(delays)-1)].
     retry_delays_seconds: Annotated[list[int], NoDecode] = Field(
         default_factory=lambda: [5, 15, 60]
     )
-    max_retry_attempts: int = 3
 
     @field_validator("retry_delays_seconds", mode="before")
     @classmethod
@@ -66,6 +68,18 @@ class Settings(BaseSettings):
         if isinstance(value, (list, tuple)):
             return [int(x) for x in value]
         raise ValueError(f"Invalid retry_delays_seconds: {value!r}")
+
+    @property
+    def max_retry_attempts(self) -> int:
+        """Сколько попыток доставки всего, включая первую."""
+        return len(self.retry_delays_seconds)
+
+    def retry_delay_for(self, attempt: int) -> int:
+        """Задержка перед попыткой номер attempt (0-based).
+
+        attempt >= числа попыток означает, что попытки исчерпаны.
+        """
+        return self.retry_delays_seconds[min(attempt, len(self.retry_delays_seconds) - 1)]
 
     # ----Notification defaults----
     default_notification_ttl_seconds: int = 60
