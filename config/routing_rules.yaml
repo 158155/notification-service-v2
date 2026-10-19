@@ -1,0 +1,12 @@
+event_types:
+  order_ready:
+    channels: [push_android, push_ios, sms]
+
+  order_paid:
+    channels: [push_android, push_ios, sms]
+
+  order_shipped:
+    channels: [push_android, push_ios]
+
+  payment_failed:
+    channels: [push_android, push_ios, sms]
