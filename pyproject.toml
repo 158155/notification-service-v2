@@ -30,6 +30,7 @@ dev = [
     "pytest-asyncio>=1.4.0",
     "ruff>=0.16.10",
     "testcontainers[postgres]>=4.8",
+    "types-pyyaml>=6.0.12.20260906",
 ]
 
 [tool.ruff]
