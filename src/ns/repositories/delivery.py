@@ -1,0 +1,173 @@
+from __future__ import annotations
+
+from collections.abc import Sequence
+from datetime import timedelta
+
+from sqlalchemy import func, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ns.db.models import DeliveryChannel, DeliveryStatus, NotificationDelivery
+
+
+class DeliveryRepository:
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def insert_for_fanout(
+        self,
+        notification_id: str,
+        targets: Sequence[tuple[DeliveryChannel, int | None]],
+    ):
+        """Создаёт попытки доставки пачкой. Возвращает только созданные строки:
+        пропущенные по конфликту (повторный fanout) в RETURNING не попадают.
+        """
+        if not targets:
+            return []
+
+        stmt = (
+            pg_insert(NotificationDelivery)
+            .values(
+                [
+                    {"notification_id": notification_id, "channel": ch, "device_id": dev}
+                    for ch, dev in targets
+                ]
+            )
+            .on_conflict_do_nothing(
+                index_elements=[
+                    NotificationDelivery.notification_id,
+                    func.coalesce(NotificationDelivery.device_id, 0),
+                    NotificationDelivery.channel,
+                ]
+            )
+            .returning(NotificationDelivery)
+        )
+        return (await self._session.execute(stmt)).scalars().all()
+
+    async def get_by_id(self, delivery_id: int) -> NotificationDelivery | None:
+        return await self._session.get(NotificationDelivery, delivery_id)
+
+    async def claim_due(self, limit: int) -> Sequence[NotificationDelivery]:
+        """Забирает готовые к попытке доставки под FOR UPDATE SKIP LOCKED.
+
+        Порядок по next_attempt_at: самые старые задержки разбираются первыми.
+        Строки остаются залоченными до конца транзакции вызывающего -
+        он обязан закоммитить или откатить (как claim_expired).
+
+        Фильтр только по состоянию самой доставки. Статус родительского
+        уведомления не проверяем: протухание уведомления - работа reaper'а,
+        он сам переведёт его доставки в failed.
+        """
+        stmt = (
+            select(NotificationDelivery)
+            .where(NotificationDelivery.status == DeliveryStatus.PENDING)
+            .where(NotificationDelivery.next_attempt_at < func.now())
+            .order_by(NotificationDelivery.next_attempt_at)
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+        )
+        return (await self._session.execute(stmt)).scalars().all()
+
+    async def mark_delivered(
+        self,
+        delivery_id: int,
+        *,
+        provider_message_id: str | None = None,
+    ) -> None:
+        """Успешная попытка: attempts+1, терминальный provider_accepted.
+
+        Обновление через ORM-присваивание: только так срабатывает
+        onupdate=func.now() у updated_at. Объект обычно уже в identity map
+        (строка заявлена claim_due) — get() не ходит в БД. Строка залочена
+        нами же с claim_due, поэтому attempts+=1 без гонок.
+        """
+        delivery = await self._get(delivery_id)
+        delivery.attempts += 1
+        delivery.status = DeliveryStatus.PROVIDER_ACCEPTED
+        delivery.provider_message_id = provider_message_id
+        delivery.last_error = None
+
+    async def mark_attempt_failed(
+        self,
+        delivery_id: int,
+        *,
+        last_error: str,
+        delay_seconds: int,
+    ) -> None:
+        """Неудачная попытка с правом на ретрай: attempts+1, следующая
+        попытка откладывается на delay_seconds, статус остаётся pending.
+
+        delay_seconds считает сервис (settings.retry_delay_for) - репозиторий
+        не знает про конфиг. Решение «попытки исчерпаны - failed» тоже на
+        сервисе: он вызывает mark_failed вместо этого метода.
+        """
+        delivery = await self._get(delivery_id)
+        delivery.attempts += 1
+        delivery.last_error = last_error
+        delivery.next_attempt_at = func.now() + timedelta(seconds=delay_seconds)
+
+    async def mark_failed(
+        self,
+        delivery_id: int,
+        *,
+        last_error: str | None = None,
+    ) -> None:
+        """
+        Терминальный failed. attempts+1: вызывается вместо
+        mark_attempt_failed, когда сервис понял, что попытка была последней.
+        Не путать с fail_pending_by_notification - там попыток не было.
+        """
+        delivery = await self._get(delivery_id)
+        delivery.attempts += 1
+        delivery.status = DeliveryStatus.FAILED
+        delivery.last_error = last_error
+
+    async def requeue_with_delay(
+        self,
+        delivery_id: int,
+        *,
+        delay_seconds: int,
+    ) -> None:
+        """
+        Отложить доставку без учёта попытки: заявленную, но не обработанную
+        строку возвращаем в расписание (воркер упал до вызова шлюза и т.п.).
+        attempts не трогаем - попытки не было.
+        """
+        delivery = await self._get(delivery_id)
+        delivery.next_attempt_at = func.now() + timedelta(seconds=delay_seconds)
+
+    async def fail_pending_by_notification(
+        self,
+        notification_id: str,
+        *,
+        last_error: str | None = None,
+    ) -> int:
+        """Bulk-перевод всех pending-доставок уведомления в failed.
+
+        Для expiry-сервиса: уведомление протухло - его незавершённые доставки
+        тоже закрываются. Core-update, а не ORM: строк может быть много,
+        грузить их в сессию не нужно. onupdate у updated_at на Core-обновлениях
+        не срабатывает, поэтому updated_at ставим явно.
+
+        Возвращает число закрытых строк (для логов)
+        """
+        stmt = (
+            update(NotificationDelivery)
+            .where(NotificationDelivery.notification_id == notification_id)
+            .where(NotificationDelivery.status == DeliveryStatus.PENDING)
+            .values(
+                status=DeliveryStatus.FAILED,
+                last_error=last_error,
+                updated_at=func.now(),
+            )
+            .returning(NotificationDelivery.id)
+        )
+        closed = (await self._session.execute(stmt)).scalars().all()
+        return len(closed)
+
+    async def _get(self, delivery_id: int) -> NotificationDelivery:
+        delivery = await self._session.get(NotificationDelivery, delivery_id)
+        if delivery is None:
+            msg = f"delivery {delivery_id} not found"
+            raise LookupError(msg)
+        return delivery
