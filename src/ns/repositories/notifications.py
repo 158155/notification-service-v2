@@ -63,22 +63,33 @@ class NotificationRepository:
         if notification is not None:
             return notification
 
+        # notification is None — значит, insert проглотил конфликт по
+        # idempotency_key: конкурирующий insert успел раньше и строка есть.
         if idempotency_key is not None:
-            return await self._get_by_idempotency_key(key=idempotency_key)
+            existing = await self.get_by_idempotency_key(key=idempotency_key)
+            if existing is None:
+                # конфликт был, значит строка существовала; исчезнуть она могла
+                # только при параллельном удалении, которого в схеме нет.
+                # Громко падаем, а не возвращаем None из метода,
+                # который обещает Notification
+                msg = f"notification with idempotency_key {idempotency_key!r} disappeared"
+                raise RuntimeError(msg)
+            return existing
 
-        # Обрабатываем ошибку если insert не вставил строку и не упал по конфликту idempotency_key
-        # это защита от будущих возможных изменений conflict target
+        # idempotency_key is None и notification is None - невозможно:
+        # NULL-ключи в уникальном индексе не конфликтуют, а коллизия PK
+        # (ULID) подняла бы IntegrityError, а не вернула None.
+        # Защита от будущих изменений conflict target: если кто-то добавит
+        # PK в арбитраж, здесь станет видно «проглоченный» конфликт.
         msg = f"failed to insert notification {notification_id}"
         raise RuntimeError(msg)
 
     async def get_by_id(self, notification_id: str) -> Notification | None:
         return await self._session.get(Notification, notification_id)
 
-    async def _get_by_idempotency_key(self, key: str) -> Notification:
+    async def get_by_idempotency_key(self, key: str) -> Notification | None:
         stmt = select(Notification).where(Notification.idempotency_key == key)
-        found = (await self._session.execute(stmt)).scalar_one()
-
-        return found
+        return (await self._session.execute(stmt)).scalar_one_or_none()
 
     async def update_status(
         self,

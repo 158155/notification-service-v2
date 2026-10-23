@@ -18,7 +18,7 @@ class IdempotencyService:
     def _key(self, key: str) -> str:
         return f"{_KEY_PREFIX}{key}"
 
-    async def _try_acquire(self, key: str) -> bool:
+    async def try_acquire(self, key: str) -> bool:
         """
         Пытается забрать ключ идемпотентности. True - этот запрос первый.
 
@@ -38,7 +38,7 @@ class IdempotencyService:
                 ex=get_settings().idempotency_ttl_seconds,
             )
         except RedisError:
-            logger.warning("Idempotency_gate_unavailable", key=key)
+            logger.warning("idempotency_gate_unavailable", key=key)
             return True
 
         return bool(acquired)
