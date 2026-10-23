@@ -9,6 +9,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ns.db.models import DeliveryChannel, DeliveryStatus, NotificationDelivery
 
+# Статусы, считающиеся успехом доставки (guard-проверка expiry-сервиса)
+SUCCESS_DELIVERY_STATUSES = (DeliveryStatus.PROVIDER_ACCEPTED, DeliveryStatus.CLIENT_ACKED)
+
 
 class DeliveryRepository:
     def __init__(self, session: AsyncSession) -> None:
@@ -164,6 +167,24 @@ class DeliveryRepository:
         )
         closed = (await self._session.execute(stmt)).scalars().all()
         return len(closed)
+
+    async def find_successful_notifications_ids(self, notification_ids: Sequence[str]) -> set[str]:
+        """
+        id уведомлений, у которых есть успешная доставка.
+
+        Guard-проверка для expiry-сервиса: один запрос на всю пачку
+        claimed-уведомлений вместо запроса на каждое.
+        """
+        if not notification_ids:
+            return set()
+
+        stmt = (
+            select(NotificationDelivery.notification_id)
+            .where(NotificationDelivery.notification_id.in_(notification_ids))
+            .where(NotificationDelivery.status.in_(SUCCESS_DELIVERY_STATUSES))
+        )
+        rows = (await self._session.execute(stmt)).scalars().all()
+        return set(rows)
 
     async def _get(self, delivery_id: int) -> NotificationDelivery:
         delivery = await self._session.get(NotificationDelivery, delivery_id)
