@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, HTTPException
+from faststream.exceptions import IncorrectState
 
 from ns.api.deps import NotificationServiceDep, SessionDep, verify_internal_secret
 from ns.schemas.notification import NotificationCreateRequest, NotificationResponse
@@ -57,4 +58,13 @@ async def create_notification(
             headers={"Retry-After": "1"},
         ) from exc
 
+    except IncorrectState as exc:
+        # Брокер не подключен (lifespan стартует без fail_fast).
+        # Строка уже закомичена: повтор с тем же idempotency_key
+        # вернёт её и перепубликует""
+        raise HTTPException(
+            status_code=503,
+            detail="message broker is unavailable, try later",
+            headers={"Retry-After": "5"},
+        ) from exc
     return NotificationResponse.model_validate(notification)
