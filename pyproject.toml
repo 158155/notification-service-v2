@@ -21,6 +21,7 @@ dependencies = [
     "redis>=8.1.0",
     "pyyaml>=6.0.3",
     "python-ulid>=3",
+    "httpx2>=2.16.0",
 ]
 
 [dependency-groups]
