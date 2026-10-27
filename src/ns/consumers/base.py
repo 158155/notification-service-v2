@@ -1,0 +1,188 @@
+from __future__ import annotations
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ns.config import Settings
+from ns.db.models import DeliveryChannel, NotificationDelivery
+from ns.gateways.base import Gateway, GatewayResult
+from ns.logging import get_logger
+from ns.repositories.delivery import DeliveryRepository
+from ns.repositories.device import DeviceRepository
+from ns.repositories.notifications import NotificationRepository
+
+logger = get_logger(__name__)
+
+# Размер батча для claim_due. Константа, а не конфиг.
+WORKER_BATCH_SIZE = 100
+
+_GATEWAY_ERROR = "gateway_error"
+
+
+class ChannelWorker:
+    def __init__(
+        self,
+        channel: DeliveryChannel,
+        gateway: Gateway,
+        settings: Settings,
+    ) -> None:
+        self._channel = channel
+        self._gateway = gateway
+        self._settings = settings
+
+    @property
+    def channel(self) -> DeliveryChannel:
+        return self._channel
+
+    async def process_due(self, session: AsyncSession) -> int:
+        """
+        Один проход: claim -> отправка -> mark_*. Возвращает число обработанных.
+
+        Коммит внутри, как в ExpiryService.run_once: лок из claim_due держится
+        до него, а атомарность "заявил пачку -> записал результаты" - суть
+        метода. Сбой в середине пачки откатывает её целиком: attempts не
+        растут, строки разберёт следующий проход.
+        """
+        claimed = await DeliveryRepository(session).claim_due(
+            WORKER_BATCH_SIZE,
+            channel=self._channel,
+        )
+        if not claimed:
+            return 0
+
+        for delivery in claimed:
+            await self._process_one(session, delivery)
+
+        await session.commit()
+        return len(claimed)
+
+    async def _process_one(
+        self,
+        session: AsyncSession,
+        delivery: NotificationDelivery,
+    ) -> None:
+        notification = await NotificationRepository(session).get_by_id(
+            delivery.notification_id,
+        )
+        if notification is None:
+            # Уведомления нет (удален вручную). Доставлять нечего и некому.
+            await DeliveryRepository(session).mark_failed(
+                delivery.id,
+                last_error="notification not found",
+            )
+            return
+
+        recipient, device_error = await self._recipient(session, delivery)
+        if device_error is not None:
+            # Постоянная ошибка. Ретраить не нужно. Устройства нет
+            await DeliveryRepository(session).mark_failed(
+                delivery.id,
+                last_error=device_error,
+            )
+            return
+
+        result = await self._send(recipient, notification.payload)
+        await self._apply_result(session, delivery, result)
+
+    async def _recipient(
+        self,
+        session: AsyncSession,
+        delivery: NotificationDelivery,
+    ) -> tuple[str | None, str | None]:
+        """
+        (push_token, None) для push; (None, None) для sms; (None, причина)
+        если устройство недоступно - канал push, а токен взять неоткуда.
+        """
+        if delivery.device_id is None:
+            # Канал без устройства(sms): телефона в схеме нет, шлюз игнорирует.
+            return None, None
+
+        device = await DeviceRepository(session).get_by_id(delivery.device_id)
+        if device is None:
+            return None, "device not found"
+        if not device.is_active:
+            return None, "device inactive"
+
+        return device.push_token, None
+
+    async def _send(
+        self,
+        recipient: str | None,
+        payload: dict,
+    ) -> GatewayResult:
+        try:
+            return await self._gateway.send(recipient=recipient, payload=payload)
+        except Exception as exc:
+            # Шлюз обязан возвращать GatewayResult, но внешний код может упасть
+            # сам (сеть, библиотека). Трактуем как временную ошибку: попытка
+            # будет посчитана, повтор спланирован.
+            logger.warning(
+                "gateway_raised",
+                channel=self._channel.value,
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            return GatewayResult(
+                ok=False,
+                error=f"{type(exc).__name__}: {exc}",
+                retryable=True,
+            )
+
+    async def _apply_result(
+        self,
+        session: AsyncSession,
+        delivery: NotificationDelivery,
+        result: GatewayResult,
+    ) -> None:
+        repo = DeliveryRepository(session)
+        error = result.error or _GATEWAY_ERROR
+
+        if result.ok:
+            outcome = "delivered"
+            await repo.mark_delivered(
+                delivery.id,
+                provider_message_id=result.provider_message_id,
+            )
+        elif not result.retryable:
+            # Постоянная ошибка (невалидный push-токен): терминальный failed.
+            # Токен больше не годится — гасим устройство, чтобы fanout
+            # следующих уведомлений его больше не выбирал.
+            outcome = "failed_permanent"
+            await repo.mark_failed(
+                delivery.id,
+                last_error=error,
+            )
+            if delivery.device_id is not None:
+                deactivated = await DeviceRepository(session).deactivate(
+                    delivery.device_id,
+                )
+                if deactivated:
+                    logger.info(
+                        "device_deactivated",
+                        device_id=delivery.device_id,
+                        delivery_id=delivery.id,
+                    )
+
+        elif delivery.attempts + 1 >= self._settings.max_retry_attempts:
+            # Эта попытка была последней: терминальный failed.
+            outcome = "failed_exhausted"
+            await repo.mark_failed(
+                delivery.id,
+                last_error=error,
+            )
+        else:
+            # delays[0] применяется после первой неудачи (попытка 0), поэтому
+            # индекс - число уже сделанных попыток.
+            outcome = "rescheduled"
+            delay = self._settings.retry_delay_for(delivery.attempts)
+            await repo.mark_attempt_failed(
+                delivery.id,
+                last_error=error,
+                delay_seconds=delay,
+            )
+
+        logger.info(
+            "delivery_attempted",
+            delivery_id=delivery.id,
+            channel=self._channel.value,
+            outcome=outcome,
+            attempts=delivery.attempts,
+        )
