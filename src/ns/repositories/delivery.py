@@ -50,7 +50,9 @@ class DeliveryRepository:
     async def get_by_id(self, delivery_id: int) -> NotificationDelivery | None:
         return await self._session.get(NotificationDelivery, delivery_id)
 
-    async def claim_due(self, limit: int) -> Sequence[NotificationDelivery]:
+    async def claim_due(
+        self, limit: int, *, channel: DeliveryChannel | None = None
+    ) -> Sequence[NotificationDelivery]:
         """Забирает готовые к попытке доставки под FOR UPDATE SKIP LOCKED.
 
         Порядок по next_attempt_at: самые старые задержки разбираются первыми.
@@ -60,6 +62,9 @@ class DeliveryRepository:
         Фильтр только по состоянию самой доставки. Статус родительского
         уведомления не проверяем: протухание уведомления - работа reaper'а,
         он сам переведёт его доставки в failed.
+
+        channel сужает выборку одним каналом: воркеры каналов независимы,
+        шторм в push_android не должен блокировать разбор sms.
         """
         stmt = (
             select(NotificationDelivery)
@@ -69,6 +74,9 @@ class DeliveryRepository:
             .limit(limit)
             .with_for_update(skip_locked=True)
         )
+        if channel is not None:
+            stmt = stmt.where(NotificationDelivery.channel == channel)
+
         return (await self._session.execute(stmt)).scalars().all()
 
     async def mark_delivered(
