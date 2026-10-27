@@ -12,6 +12,14 @@ class DeviceRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
+    async def get_by_id(self, device_id: int) -> Device | None:
+        """
+        push_token по id из delivery. Активность не фильтруем: воркер
+        решает по факту (device is None / not is_active -> failed без
+        ретрая), а не репозиторий
+        """
+        return await self._session.get(Device, device_id)
+
     async def get_active_by_user(
         self,
         user_id: int,
