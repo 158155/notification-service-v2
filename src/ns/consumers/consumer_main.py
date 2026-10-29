@@ -1,4 +1,4 @@
-# uv run python -m ns.consumer_main
+# uv run python -m ns.consumers.consumer_main
 
 from __future__ import annotations
 
