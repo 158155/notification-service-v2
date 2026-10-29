@@ -4,7 +4,7 @@ from ns.config import Settings, get_settings
 from ns.gateways.base import StubGateway
 
 
-class FcmGateway(StubGateway):
+class ApnsGateway(StubGateway):
     def __init__(self, settings: Settings | None = None) -> None:
         s = settings or get_settings()
         super().__init__(

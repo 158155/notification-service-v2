@@ -42,6 +42,13 @@ class Settings(BaseSettings):
     rabbitmq_reconnect_interval_seconds: int = 5
     rabbitmq_graceful_timeout_seconds: int = 15
 
+    # ----Consumer loops----
+    # Kick ловит первую попытку мгновенно; poller подхватывает отложенные
+    # ретраи (next_attempt_at) и kick'и, потерянные брокером.
+    worker_poll_interval_seconds: float = 1.0
+    # Reaper: закрытие просроченых уведомлений (ExpiryService.run_once).
+    reaper_interval_seconds: float = 30.0
+
     # ----Auth----
     internal_api_secret: str
 
