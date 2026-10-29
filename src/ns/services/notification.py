@@ -67,7 +67,7 @@ class NotificationService:
         # Неизвестное событие - 422, без ключа в Redis, без записи в БД.
         channels_for(event_type)
 
-        acuired_key: str | None = None
+        acquired_key: str | None = None
         if idempotency_key is not None:
             if await self._idempotency.try_acquire(idempotency_key):
                 acquired_key = idempotency_key
@@ -104,8 +104,8 @@ class NotificationService:
         finally:
             # Ключ отдаём, только если ничего не закоммитили: иначе клиент
             # не сможет повторить запрос с тем же ключом до конца TTL.
-            if acuired_key is not None and not commited:
-                await self._idempotency.release(acuired_key)
+            if acquired_key is not None and not commited:
+                await self._idempotency.release(acquired_key)
 
         await self._publish(notification.id)
         logger.info(
