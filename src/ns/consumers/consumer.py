@@ -101,10 +101,15 @@ def create_consumer_app(*, settings: Settings) -> FastStream:
                 error=str(exc),
             )
             await message.reject()
-        except Exception:
+        except Exception as exc:
             # Транзиентная ошибка (БД, сеть): redelivery. У fanout нет poller'а,
             # потерянное сообщение застряло бы в pending навсегда. Цикл ограничен
             # x-delivery-limit, дальше - парковка.
+            logger.exception(
+                "fanout_failed",
+                notification_id=notification_id,
+                error=str(exc),
+            )
             await message.nack(requeue=True)
         else:
             await message.ack()
