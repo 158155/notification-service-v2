@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from datetime import timedelta
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, literal, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -39,7 +39,7 @@ class DeliveryRepository:
             .on_conflict_do_nothing(
                 index_elements=[
                     NotificationDelivery.notification_id,
-                    func.coalesce(NotificationDelivery.device_id, 0),
+                    func.coalesce(NotificationDelivery.device_id, literal(0, literal_execute=True)),
                     NotificationDelivery.channel,
                 ]
             )
