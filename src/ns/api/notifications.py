@@ -7,7 +7,7 @@ from faststream.exceptions import IncorrectState
 
 from ns.api.deps import NotificationServiceDep, SessionDep, verify_internal_secret
 from ns.schemas.notification import NotificationCreateRequest, NotificationResponse
-from ns.services.notification import DublicateInFlightError
+from ns.services.notification import DuplicateInFlightError
 from ns.services.routing_rules import UnknownEventTypeError, known_event_types
 
 # Длина ключа ограничена колонкой notifications.idempotency_key (String(128))
@@ -51,7 +51,7 @@ async def create_notification(
             detail=f"unknown event_type {exc.event_type!r}, known: {list(known_event_types())}",
         ) from exc
 
-    except DublicateInFlightError as exc:
+    except DuplicateInFlightError as exc:
         raise HTTPException(
             status_code=409,
             detail=str(exc),

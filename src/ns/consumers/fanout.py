@@ -50,7 +50,7 @@ class FanoutService:
 
         for skipped in resolved.skipped:
             logger.info(
-                "fanout_channel_skiped",
+                "fanout_channel_skipped",
                 notification_id=notification_id,
                 channel=skipped.channel.value,
                 reason=skipped.reason.value,
@@ -71,7 +71,7 @@ class FanoutService:
                 routing_key=delivery.channel.value,
             )
         logger.info(
-            "fanoout_completed",
+            "fanout_completed",
             notification_id=notification_id,
             created=len(created),
             skipped=len(resolved.skipped),

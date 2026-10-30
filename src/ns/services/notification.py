@@ -16,7 +16,7 @@ from ns.services.routing_rules import channels_for
 logger = get_logger(__name__)
 
 
-class DublicateInFlightError(Exception):
+class DuplicateInFlightError(Exception):
     """
     Повторный запрос с тем же Idempotency-Key, пока первый ещё в обработке.
 
@@ -76,8 +76,8 @@ class NotificationService:
                     idempotency_key
                 )
                 if existing is None:
-                    logger.info("notification_dublicate_in_flight", idempotency_key=idempotency_key)
-                    raise DublicateInFlightError(idempotency_key)
+                    logger.info("notification_duplicate_in_flight", idempotency_key=idempotency_key)
+                    raise DuplicateInFlightError(idempotency_key)
                 await self._publish(existing.id)
                 logger.info(
                     "notification_existing",

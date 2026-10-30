@@ -10,7 +10,7 @@ from ns.repositories.preferences import PreferencesRepository
 from ns.services.routing_rules import channels_for
 
 
-class SkipedReason(StrEnum):
+class SkippedReason(StrEnum):
     """Почему канал из правила не попал в таргет"""
 
     DISABLED_BY_PREFS = "disabled_by_prefs"
@@ -30,7 +30,7 @@ class SkippedChannel:
     """Канал из правила, который не доставлен. Пока только для логов"""
 
     channel: DeliveryChannel
-    reason: SkipedReason
+    reason: SkippedReason
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,7 +79,7 @@ class ChannelResolver:
         for channel in channels:
             if channel in disabled:
                 skipped.append(
-                    SkippedChannel(channel=channel, reason=SkipedReason.DISABLED_BY_PREFS)
+                    SkippedChannel(channel=channel, reason=SkippedReason.DISABLED_BY_PREFS)
                 )
                 continue
 
@@ -90,7 +90,7 @@ class ChannelResolver:
 
             devices = await self._devices.get_active_by_user(user_id, platform)
             if not devices:
-                skipped.append(SkippedChannel(channel=channel, reason=SkipedReason.NO_DEVICE))
+                skipped.append(SkippedChannel(channel=channel, reason=SkippedReason.NO_DEVICE))
                 continue
 
             targets.extend(ResolvedTarget(channel=channel, device_id=d.id) for d in devices)
