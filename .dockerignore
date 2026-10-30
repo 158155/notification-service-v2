@@ -1,0 +1,26 @@
+# Секреты и локальное окружение в образ не попадают:
+# настройки идут через compose env_file в рантайме
+.env
+.env.*
+
+.venv
+.git
+.gitignore
+.mypy_cache
+.ruff_cache
+.pytest_cache
+
+# В образ не нужны: тесты ходят в собственные контейнеры
+tests
+scripts
+
+# Документация и оркестрация — не рантайм
+README.md
+plan.md
+known_issues.md
+Dockerfile
+docker-compose.yml
+.dockerignore
+
+**/__pycache__
+**/*.pyc

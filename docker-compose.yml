@@ -1,0 +1,51 @@
+x-app: &app
+  build: .
+  image: notification-service:latest
+  env_file: .env
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+services:
+  migrate:
+    <<: *app
+    # Идемпотентен: на head делает no-op, поэтому безопасен при каждом up.
+    # Отдельный one-shot, а не шаг api/consumer: два параллельных alembic
+    # гонялись бы за версию в alembic_version.
+    command: alembic upgrade head
+    restart: "no"
+    mem_limit: 256m
+    cpus: 0.5
+
+  api:
+    <<: *app
+    command: uvicorn ns.main:app --host 0.0.0.0 --port 8000
+    ports:
+      - "8000:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    # Slim без curl: проверка штатным python из venv
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    stop_grace_period: 30s
+    mem_limit: 512m
+    cpus: 1.0
+
+  consumer:
+    <<: *app
+    command: python -m ns.consumers.consumer_main
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    # Lifespan должен успеть погасить poller'ы/reaper и сделать engine.dispose()
+    stop_grace_period: 35s
+    mem_limit: 512m
+    cpus: 1.0
