@@ -77,7 +77,7 @@ class ChannelResolver:
         skipped: list[SkippedChannel] = []
 
         for channel in channels:
-            if channel is disabled:
+            if channel in disabled:
                 skipped.append(
                     SkippedChannel(channel=channel, reason=SkipedReason.DISABLED_BY_PREFS)
                 )
