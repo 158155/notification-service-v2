@@ -10,6 +10,7 @@ from ns.config import get_settings
 from ns.db.engine import create_engine, create_session_factory
 from ns.logging import get_logger, setup_logging
 from ns.rabbit.broker import create_broker
+from ns.rabbit.queues import declare_topology
 from ns.redis.client import create_redis
 from ns.services.idempotency import IdempotencyService
 from ns.services.notification import NotificationService
@@ -47,6 +48,15 @@ def create_app() -> FastAPI:
             await broker.start()
         except Exception:
             logger.warning("broker start failed", reason="rabbitmq unavailable")
+        else:
+            # Топология идемпотентна: consumer объявляет её при своём старте,
+            # но API может стартовать первым (DR / свежий брокер) и публиковать
+            # в несуществующий exchange. Объявляем сами, чтобы закрыть гонку.
+            try:
+                await declare_topology(broker)
+            except Exception:
+                logger.warning("declare topology failed", reason="rabbitmq unavailable")
+
         app.state.broker = broker
 
         app.state.idempotency = IdempotencyService(app.state.redis)
