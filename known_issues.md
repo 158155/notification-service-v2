@@ -323,6 +323,31 @@ POST — parking пуст.
 
 ---
 
+## Владение топологией (API публикует, consumer объявляет) — решено
+
+- **Дата фиксации:** 2026-10-30
+- **Статус:** решено, 2026-10-30 (ветка `feature/api-declare-topology`)
+- **Зона:** `src/ns/main.py` (lifespan), `src/ns/rabbit/queues.py::declare_topology`
+- **Связано с:** «publish при лежащем брокере» (known_issues), известная проблема #2
+
+### Суть
+
+На чистом брокере (DR, свежий RabbitMQ) API мог стартовать до consumer'а и
+публиковать в несуществующий exchange `ns.ingest` — сообщение терялось молча.
+Consumer объявлял топологию только в своём `@app.after_startup`.
+
+### Решение
+
+API тоже вызывает `declare_topology(broker)` в lifespan, сразу после успешного
+`broker.start()`, под guard'ом (try/except → warning, без краша процесса). Если
+broker не поднялся — декларация пропускается, `/ready` показывает
+`rabbitmq: false`, publish вернёт 503 (строка в БД уже закоммичена, повтор
+ключом её вернёт). `declare_topology` идемпотентна, поэтому повторный вызов от
+consumer'а безопасен. Тип исключения publish при падении channel (не только
+`IncorrectState`) остаётся открытым пунктом «publish при лежащем брокере».
+
+---
+
 ## Batch-транзакция с сетевыми вызовами под локами — решено (claim → commit → send)
 
 - **Дата фиксации:** 2026-10-30
