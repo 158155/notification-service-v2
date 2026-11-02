@@ -320,3 +320,40 @@ POST — parking пуст.
 5. Один consumer-процесс — это зафиксированное решение (plan.md п.30–33 зачёркнуты), а не забывчивость. --scale consumer=2 безопасен, изоляция каналов уже есть в claim_due(channel=...). Пер-канальные процессы — масштабирование, когда цифры потребуют.
 6. Нет unit-слоя — e2e-first позиция защищаема (16 e2e поймали реальный generic-plan баг), но точечно согласен: resolver, retry_delay_for, границы attempts в _apply_result — чистая логика, unit'ы там дёшевы и окупятся.
 7. Метрики/трейсинг/request-id как «нет вообще» — перегиб ревью: structlog с notification_id/delivery_id в событиях уже даёт сквозной поиск (parking-инцидент мы так и расследовали). Трейсинг — усложнение, отложить; критичный минимум уже назван в п.3.
+
+---
+
+## Batch-транзакция с сетевыми вызовами под локами — решено (claim → commit → send)
+
+- **Дата фиксации:** 2026-10-30
+- **Статус:** решено, 2026-10-30 (ветка `feature/worker-claim-commit-send`)
+- **Зона:** `src/ns/consumers/base.py::process_due`, `src/ns/repositories/delivery.py::claim_due`, `src/ns/db/models.py::DeliveryStatus`
+- **Связано с:** известная проблема #1 (самый острый пункт ревью)
+
+### Суть
+
+`process_due` держал `FOR UPDATE SKIP LOCKED` на 100 строках, пока внутри шли
+`gateway.send()`. С реальным провайдером (100–500мс × 100 строк) получались
+транзакции по десятки секунд, давление на пул соединений и idle-in-transaction.
+
+### Решение
+
+Введён промежуточный статус `sending` и колонка `sending_since` (миграция
+`5bc5e0fb2a2e`). `claim_due` теперь атомарно переводит pending→sending в одной
+короткой транзакции и сразу коммитится, поэтому лок не удерживается на время
+отправки. `process_due` после claim коммитит, отправляет вне транзакции, а
+результат пишет отдельным commit'ом на каждую доставку. Зависшие в `sending`
+строки (воркер упал до записи результата) разбирает reaper через
+`requeue_stuck_sending` (порог 60с) без учёта попытки.
+
+### Что изменилось в репозитории
+
+- `mark_delivered` / `mark_attempt_failed` / `mark_failed` / `requeue_with_delay`
+  очищают `sending_since` и корректно переводят статус (pending/failed/provider_accepted).
+- `fail_pending_by_notification` учитывает и `pending`, и `sending`.
+- Добавлен `requeue_stuck_sending`.
+
+### Проверка
+
+- `uv run mypy .` — OK, `uvx ruff check .` — OK.
+- `uv run pytest tests/` — 17/17 passed.

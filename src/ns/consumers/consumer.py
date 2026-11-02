@@ -26,6 +26,7 @@ from ns.rabbit.queues import (
     WORK_QUEUES_BY_CHANNEL,
     declare_topology,
 )
+from ns.repositories.delivery import DeliveryRepository
 from ns.services.expiry import ExpiryService
 from ns.services.routing_rules import UnknownEventTypeError, load_rules
 
@@ -164,6 +165,14 @@ async def _reaper(
         try:
             async with session_factory() as session:
                 closed = await ExpiryService().run_once(session, limit=REAPER_BATCH_SIZE)
+                requeued = await DeliveryRepository(session).requeue_stuck_sending(
+                    older_than_seconds=60.0,
+                )
+                if requeued:
+                    await session.commit()
+                    logger.info("stuck_sending_requeued", count=requeued)
+                else:
+                    await session.commit()
         except Exception:
             logger.exception("expiry_reaper_failed")
             closed = 0

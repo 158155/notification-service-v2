@@ -46,6 +46,7 @@ class DeliveryStatus(enum.StrEnum):
     """Статус конкретной попытки доставки"""
 
     PENDING = "pending"  # Создано, ждет воркер
+    SENDING = "sending"  # Отправляется
     PROVIDER_ACCEPTED = "provider_accepted"  # Шлюз вернул 200
     CLIENT_ACKED = "client_acked"  # Клиент пдтвердил получение
     FAILED = "failed"  # Исчерпаны попытки
@@ -195,6 +196,7 @@ class NotificationDelivery(Base):
         nullable=False,
         server_default=func.now(),
     )
+    sending_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     provider_message_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -234,6 +236,11 @@ class NotificationDelivery(Base):
             "ix_notification_deliveries_due",
             next_attempt_at,
             postgresql_where=text("status = 'pending'"),
+        ),
+        Index(
+            "ix_notification_delivery_sending_since",
+            sending_since,
+            postgresql_where=text("status = 'sending'"),
         ),
     )
 
