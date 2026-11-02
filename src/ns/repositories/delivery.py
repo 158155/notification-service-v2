@@ -53,21 +53,20 @@ class DeliveryRepository:
     async def claim_due(
         self, limit: int, *, channel: DeliveryChannel | None = None
     ) -> Sequence[NotificationDelivery]:
-        """Забирает готовые к попытке доставки под FOR UPDATE SKIP LOCKED.
+        """Атомарно переводит pending-строки в sending и возвращает их.
 
-        Порядок по next_attempt_at: самые старые задержки разбираются первыми.
-        Строки остаются залоченными до конца транзакции вызывающего -
-        он обязан закоммитить или откатить (как claim_expired).
+        Одна короткая транзакция: SELECT под FOR UPDATE SKIP LOCKED + UPDATE
+        в одном statement. Лок не удерживается на время отправки - коммит
+        сразу после RETURNING, вызывающий шлёт уже вне транзакции.
 
-        Фильтр только по состоянию самой доставки. Статус родительского
-        уведомления не проверяем: протухание уведомления - работа reaper'а,
-        он сам переведёт его доставки в failed.
+        attempts НЕ инкрементится: попытка фиксируется в mark_*, а падение
+        между claim-ом и результатом откатывается через requeue_with_delay
+        без потери попытки.
 
-        channel сужает выборку одним каналом: воркеры каналов независимы,
-        шторм в push_android не должен блокировать разбор sms.
+        Строки в status='sending' повторно не забираются: фильтр pending.
         """
-        stmt = (
-            select(NotificationDelivery)
+        base = (
+            select(NotificationDelivery.id)
             .where(NotificationDelivery.status == DeliveryStatus.PENDING)
             .where(NotificationDelivery.next_attempt_at < func.now())
             .order_by(NotificationDelivery.next_attempt_at)
@@ -75,8 +74,19 @@ class DeliveryRepository:
             .with_for_update(skip_locked=True)
         )
         if channel is not None:
-            stmt = stmt.where(NotificationDelivery.channel == channel)
+            base = base.where(NotificationDelivery.channel == channel)
 
+        ids_cte = base.cte("claimed_ids")
+        stmt = (
+            update(NotificationDelivery)
+            .where(NotificationDelivery.id.in_(select(ids_cte.c.id)))
+            .values(
+                status=DeliveryStatus.SENDING,
+                sending_since=func.now(),
+                updated_at=func.now(),
+            )
+            .returning(NotificationDelivery)
+        )
         return (await self._session.execute(stmt)).scalars().all()
 
     async def mark_delivered(
@@ -89,14 +99,14 @@ class DeliveryRepository:
 
         Обновление через ORM-присваивание: только так срабатывает
         onupdate=func.now() у updated_at. Объект обычно уже в identity map
-        (строка заявлена claim_due) — get() не ходит в БД. Строка залочена
-        нами же с claim_due, поэтому attempts+=1 без гонок.
+        (строка заявлена claim_due) — get() не ходит в БД.
         """
         delivery = await self._get(delivery_id)
         delivery.attempts += 1
         delivery.status = DeliveryStatus.PROVIDER_ACCEPTED
         delivery.provider_message_id = provider_message_id
         delivery.last_error = None
+        delivery.sending_since = None
 
     async def mark_attempt_failed(
         self,
@@ -116,6 +126,8 @@ class DeliveryRepository:
         delivery.attempts += 1
         delivery.last_error = last_error
         delivery.next_attempt_at = func.now() + timedelta(seconds=delay_seconds)
+        delivery.status = DeliveryStatus.PENDING
+        delivery.sending_since = None
 
     async def mark_failed(
         self,
@@ -132,6 +144,7 @@ class DeliveryRepository:
         delivery.attempts += 1
         delivery.status = DeliveryStatus.FAILED
         delivery.last_error = last_error
+        delivery.sending_since = None
 
     async def requeue_with_delay(
         self,
@@ -146,6 +159,34 @@ class DeliveryRepository:
         """
         delivery = await self._get(delivery_id)
         delivery.next_attempt_at = func.now() + timedelta(seconds=delay_seconds)
+        delivery.status = DeliveryStatus.PENDING
+        delivery.sending_since = None
+
+    async def requeue_stuck_sending(
+        self,
+        *,
+        older_than_seconds: float,
+    ) -> int:
+        """Возвращает в pending зависшие sending-строки (воркер упал до записи
+        результата). Попытка не засчитывается - attempts не трогаем.
+        """
+        stmt = (
+            update(NotificationDelivery)
+            .where(NotificationDelivery.status == DeliveryStatus.SENDING)
+            .where(
+                NotificationDelivery.sending_since
+                < func.now() - timedelta(seconds=older_than_seconds)
+            )
+            .values(
+                status=DeliveryStatus.PENDING,
+                next_attempt_at=func.now(),
+                sending_since=None,
+                updated_at=func.now(),
+            )
+            .returning(NotificationDelivery.id)
+        )
+        rows = (await self._session.execute(stmt)).scalars().all()
+        return len(rows)
 
     async def fail_pending_by_notification(
         self,
@@ -165,7 +206,9 @@ class DeliveryRepository:
         stmt = (
             update(NotificationDelivery)
             .where(NotificationDelivery.notification_id == notification_id)
-            .where(NotificationDelivery.status == DeliveryStatus.PENDING)
+            .where(
+                NotificationDelivery.status.in_([DeliveryStatus.PENDING, DeliveryStatus.SENDING])
+            )
             .values(
                 status=DeliveryStatus.FAILED,
                 last_error=last_error,

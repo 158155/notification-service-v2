@@ -35,12 +35,13 @@ class ChannelWorker:
 
     async def process_due(self, session: AsyncSession) -> int:
         """
-        Один проход: claim -> отправка -> mark_*. Возвращает число обработанных.
+        Один проход: claim -> commit -> отправка -> запись результата.
+        Возвращает число обработанных.
 
-        Коммит внутри, как в ExpiryService.run_once: лок из claim_due держится
-        до него, а атомарность "заявил пачку -> записал результаты" - суть
-        метода. Сбой в середине пачки откатывает её целиком: attempts не
-        растут, строки разберёт следующий проход.
+        claim_due атомарно переводит pending-строки в sending и коммитится
+        короткой транзакцией, чтобы лок не держался на время вызова шлюзов.
+        Каждая доставка коммитится отдельно, чтобы сбой не откатывал уже
+        записанные результаты; зависшие в sending строки разбирает reaper.
         """
         claimed = await DeliveryRepository(session).claim_due(
             WORKER_BATCH_SIZE,
@@ -49,10 +50,21 @@ class ChannelWorker:
         if not claimed:
             return 0
 
-        for delivery in claimed:
-            await self._process_one(session, delivery)
-
+        # Короткая транзакция: claim уже перевёл строки в sending.
+        # Коммитим сразу, чтобы не держать лок на время вызова шлюзов.
         await session.commit()
+
+        for delivery in claimed:
+            try:
+                await self._process_one(session, delivery)
+                await session.commit()
+            except Exception:
+                await session.rollback()
+                logger.exception(
+                    "process_one_failed",
+                    channel=self._channel.value,
+                    delivery_id=delivery.id,
+                )
         return len(claimed)
 
     async def _process_one(
