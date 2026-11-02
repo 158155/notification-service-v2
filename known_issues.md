@@ -323,6 +323,54 @@ POST — parking пуст.
 
 ---
 
+## Наблюдаемость consumer'а — решено
+
+- **Дата фиксации:** 2026-10-30
+- **Статус:** решено, 2026-10-30 (heartbeat + метрики + /health/consumer)
+- **Зона:** `src/ns/consumers/consumer.py` (lifespan, `_heartbeat`, `_metrics`), `src/ns/api/health.py` (`/health/consumer`), `src/ns/config.py`
+- **Связано с:** известная проблема #3 (слепая зона: мёртвый consumer, зелёный /ready)
+
+### Суть
+
+Consumer-процесс мог умереть молча, а API `/ready` оставался зелёным
+(проверял только БД/Redis/RabbitMQ). Не было heartbeat'а consumer'а, метрик
+глубины `fanout.ingest`/`parking.undeliverable` и возраста pending-доставок.
+
+### Решение
+
+1. **Heartbeat в Redis.** Фоновая таска `_heartbeat` каждые
+   `consumer_heartbeat_interval_seconds` (5с) пишет ключ
+   `ns:consumer:heartbeat:{host}:{pid}` с payload `{ts, pid, host, version}`
+   и TTL `consumer_heartbeat_ttl_seconds` (30с). Писать из реального
+   `while True`-цикла, а не разово на старте — зависший event loop перестанет
+   обновлять ключ. При остановке ключ убирает TTL.
+
+2. **Отдельный эндпоинт `/health/consumer`** (не в `/ready`). API проверяет
+   свежесть heartbeat'ов: 200 если ≥1 свежий (порог `2 × interval`), иначе 503.
+   `/ready` по-прежнему отвечает за готовность самого API-процесса, чтобы
+   падение consumer'а не выводило API из балансировки.
+
+3. **Метрики** (таска `_metrics`, раз в `consumer_metrics_interval_seconds`):
+   - глубина `fanout.ingest` и `parking.undeliverable` через passive
+     `declare_queue` (`.declaration_result.message_count`);
+   - возраст pending = `now() - min(created_at)` по `status='pending'`
+     (именно «отставание», а не ближайший ретрай);
+   - лог `consumer_metrics` через structlog + запись в Redis-ключ
+     `ns:consumer:metrics:{host}:{pid}` (JSON, TTL 30с) для внешнего монитора.
+
+4. **Версия** `app_version` (env `APP_VERSION`, по умолчанию `dev`).
+
+Счётчики processed/failed за интервал отложены (п.7 known_issues:
+«метрики вообще»). HTTP-эндпоинт в consumer-процессе не добавлялся — нет k8s;
+при необходимости liveness делается exec-probe по файлу-маркеру.
+
+### Проверка
+
+- `uv run mypy .` — OK, `uvx ruff check .` — OK.
+- `uv run pytest tests/` — 17/17 passed.
+
+---
+
 ## Владение топологией (API публикует, consumer объявляет) — решено
 
 - **Дата фиксации:** 2026-10-30
