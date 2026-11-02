@@ -49,6 +49,12 @@ class Settings(BaseSettings):
     # Reaper: закрытие просроченых уведомлений (ExpiryService.run_once).
     reaper_interval_seconds: float = 30.0
 
+    # ----Consumer observability----
+    consumer_heartbeat_interval_seconds: float = 5.0
+    consumer_heartbeat_ttl_seconds: int = 30
+    consumer_metrics_interval_seconds: int = 30
+    app_version: str = "dev"
+
     # ----Auth----
     internal_api_secret: str
 

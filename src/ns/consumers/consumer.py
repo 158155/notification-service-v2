@@ -1,18 +1,25 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import os
+import socket
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 
 from faststream import FastStream
-from faststream.rabbit import RabbitMessage
+from faststream.rabbit import RabbitBroker, RabbitMessage
+from redis.asyncio import Redis
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ns.config import Settings
 from ns.consumers.base import ChannelWorker
 from ns.consumers.fanout import FanoutService
 from ns.db.engine import create_engine, create_session_factory
-from ns.db.models import DeliveryChannel
+from ns.db.models import DeliveryChannel, DeliveryStatus, NotificationDelivery
 from ns.gateways.apns import ApnsGateway
 from ns.gateways.base import Gateway
 from ns.gateways.fcm import FcmGateway
@@ -23,9 +30,11 @@ from ns.rabbit.queues import (
     DELIVERY_EXCHANGE,
     FANOUT_QUEUE,
     INGEST_EXCHANGE,
+    PARKING_QUEUE,
     WORK_QUEUES_BY_CHANNEL,
     declare_topology,
 )
+from ns.redis.client import close_redis, create_redis
 from ns.repositories.delivery import DeliveryRepository
 from ns.services.expiry import ExpiryService
 from ns.services.routing_rules import UnknownEventTypeError, load_rules
@@ -46,6 +55,7 @@ def create_consumer_app(*, settings: Settings) -> FastStream:
     session_factory = create_session_factory(engine)
     broker = create_broker(settings, fail_fast=True)
     fanout = FanoutService(broker=broker)
+    redis = create_redis(settings)
 
     def _worker(channel: DeliveryChannel) -> ChannelWorker:
         gateway: Gateway
@@ -71,12 +81,15 @@ def create_consumer_app(*, settings: Settings) -> FastStream:
             for worker in workers.values()
         ]
         tasks.append(asyncio.create_task(_reaper(session_factory, reaper_interval)))
+        tasks.append(asyncio.create_task(_heartbeat(redis, settings)))
+        tasks.append(asyncio.create_task(_metrics(session_factory, broker, redis, settings)))
         yield
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         # Тот же цикл, где создавались соединения пула: dispose без шума
         # про «Event loop is closed».
+        await close_redis(redis)
         await engine.dispose()
 
     app = FastStream(broker, lifespan=lifespan)
@@ -136,6 +149,66 @@ def create_consumer_app(*, settings: Settings) -> FastStream:
         _register_kick(channel.value, worker)
 
     return app
+
+
+async def _heartbeat(redis: Redis, settings: Settings) -> None:
+    host = socket.gethostname()
+    pid = os.getpid()
+    instance_id = f"{host}:{pid}"
+    key = f"ns:consumer:heartbeat: {instance_id}"
+    interval = settings.consumer_heartbeat_interval_seconds
+    ttl = settings.consumer_heartbeat_ttl_seconds
+    payload_base = {"pid": pid, "host": host, "version": settings.app_version}
+    while True:
+        try:
+            payload = {"ts": time.time(), **payload_base}
+            await redis.set(key, json.dumps(payload), ex=ttl)
+        except Exception:
+            logger.exception("consumer_heartbeat_failed")
+        await asyncio.sleep(interval)
+
+
+async def _metrics(
+    session_factory: async_sessionmaker[AsyncSession],
+    broker: RabbitBroker,
+    redis: Redis,
+    settings: Settings,
+) -> None:
+    interval = settings.consumer_metrics_interval_seconds
+    ttl = max(3 * interval, settings.consumer_heartbeat_ttl_seconds)
+    instance_id = f"{socket.gethostname()}:{os.getpid()}"
+    metrics_key = f"ns:consumer:metrics:{instance_id}"
+    while True:
+        try:
+            async with session_factory() as session:
+                result = await session.execute(
+                    select(func.min(NotificationDelivery.created_at)).where(
+                        NotificationDelivery.status == DeliveryStatus.PENDING
+                    )
+                )
+                oldest = result.scalars().one_or_none()
+            lag = (datetime.now(UTC) - oldest).total_seconds() if oldest is not None else 0.0
+            depths: dict[str, int] = {}
+            for name, q in (
+                ("fanout.ingest", FANOUT_QUEUE),
+                ("parking_undeliverable", PARKING_QUEUE),
+            ):
+                try:
+                    declared = await broker.declare_queue(q)
+                    depths[name] = declared.declaration_result.message_count or 0
+                except Exception:
+                    depths[name] = -1
+
+            payload = {
+                "ts": time.time(),
+                "lag_seconds": round(lag, 2),
+                "depths": depths,
+            }
+            logger.info("consumer_metrics", **payload)
+            await redis.set(metrics_key, json.dumps(payload), ex=ttl)
+        except Exception:
+            logger.exception("consumer_metrics_failed")
+        await asyncio.sleep(interval)
 
 
 async def _poller(
