@@ -70,6 +70,12 @@ class Settings(BaseSettings):
     gateway_apns_latency_seconds: float = 0.05
     gateway_sms_latency_seconds: float = 0.1
 
+    # ----FCM gateway (mock, протокол FCM HTTP v1)-----
+    gateway_fcm_base_url: str = "http://192.168.101.10:8082"
+    gateway_fcm_project_id: str = "notification-service"
+    gateway_fcm_auth_token: str = "mock-token"
+    gateway_fcm_timeout_seconds: float = 10.0
+
     # -----Retry / backoff----
     # Единственный источник истины: список задержек. Число попыток выводится
     # из его длины (max_retry_attempts), держать второе поле отдельно нельзя —
