@@ -15,7 +15,7 @@ _PERMANENT_ERROR_CODES = frozenset({"INVALID_ARGUMENT", "UNREGISTERED", "SENDER_
 
 def _as_data_value(value: Any) -> str:
     # FCM data принимает только str: int/bool/вложенность сериализуем
-    if not isinstance(value, str):
+    if isinstance(value, str):
         return value
     return json.dumps(value, ensure_ascii=False)
 
