@@ -62,11 +62,9 @@ class Settings(BaseSettings):
     idempotency_ttl_seconds: int = 86_400
 
     # ----Gateway stubs-----
-    gateway_fcm_error_rate: float = Field(default=0.001, ge=0.0, le=1.0)
     gateway_apns_error_rate: float = Field(default=0.001, ge=0.0, le=1.0)
     gateway_sms_error_rate: float = Field(default=0.001, ge=0.0, le=1.0)
 
-    gateway_fcm_latency_seconds: float = 0.05
     gateway_apns_latency_seconds: float = 0.05
     gateway_sms_latency_seconds: float = 0.1
 
