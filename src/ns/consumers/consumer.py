@@ -44,8 +44,14 @@ logger = get_logger(__name__)
 REAPER_BATCH_SIZE = 500
 
 
-def create_consumer_app(*, settings: Settings) -> FastStream:
-    """Фабрика консьмерного приложения. Тесты подсовывают свои контейнеры"""
+def create_consumer_app(
+    *,
+    settings: Settings,
+    gateway_overrides: dict[DeliveryChannel, Gateway] | None = None,
+) -> FastStream:
+    """Фабрика консьмерного приложения. Тесты подсовывают свои контейнеры
+    и шлюзы (gateway_overrides)
+    """
 
     setup_logging()
     # Битые правила - не поднимаем приложение
@@ -57,18 +63,20 @@ def create_consumer_app(*, settings: Settings) -> FastStream:
     fanout = FanoutService(broker=broker)
     redis = create_redis(settings)
 
-    def _worker(channel: DeliveryChannel) -> ChannelWorker:
-        gateway: Gateway
+    def _default_gateway(channel: DeliveryChannel) -> Gateway:
         if channel is DeliveryChannel.PUSH_ANDROID:
-            gateway = FcmGateway(settings)
-        elif channel is DeliveryChannel.PUSH_IOS:
-            gateway = ApnsGateway(settings)
-        else:
-            gateway = SmsGateway(settings)
+            return FcmGateway(settings)
+        if channel is DeliveryChannel.PUSH_IOS:
+            return ApnsGateway(settings)
+        return SmsGateway(settings)
 
-        return ChannelWorker(channel, gateway, settings)
-
-    workers = {channel: _worker(channel) for channel in DeliveryChannel}
+    overrirdes = gateway_overrides or {}
+    gateways = {
+        channel: overrirdes.get(channel) or _default_gateway(channel) for channel in DeliveryChannel
+    }
+    workers = {
+        channel: ChannelWorker(channel, gateways[channel], settings) for channel in DeliveryChannel
+    }
 
     @asynccontextmanager
     async def lifespan() -> AsyncIterator[None]:
@@ -87,6 +95,9 @@ def create_consumer_app(*, settings: Settings) -> FastStream:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        for gateway in gateways.values():
+            if isinstance(gateway, FcmGateway):
+                await gateway.aclose()
         # Тот же цикл, где создавались соединения пула: dispose без шума
         # про «Event loop is closed».
         await close_redis(redis)
