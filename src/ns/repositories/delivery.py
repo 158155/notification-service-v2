@@ -1,13 +1,20 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import timedelta
+from datetime import datetime, timedelta
 
-from sqlalchemy import func, literal, select, update
+from sqlalchemy import func, literal, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ns.db.models import DeliveryChannel, DeliveryStatus, NotificationDelivery
+from ns.db.models import (
+    DeliveryChannel,
+    DeliveryStatus,
+    Device,
+    Notification,
+    NotificationDelivery,
+    NotificationStatus,
+)
 
 # Статусы, считающиеся успехом доставки (guard-проверка expiry-сервиса)
 SUCCESS_DELIVERY_STATUSES = (DeliveryStatus.PROVIDER_ACCEPTED, DeliveryStatus.CLIENT_ACKED)
@@ -187,6 +194,62 @@ class DeliveryRepository:
         )
         rows = (await self._session.execute(stmt)).scalars().all()
         return len(rows)
+
+    async def requeue_failed(
+        self,
+        *,
+        channel: DeliveryChannel | None = None,
+        failed_since: datetime | None = None,
+        limit: int = 500,
+        dry_run: bool = False,
+    ) -> list[int]:
+        """Операторский повтор failed-доставок (DB-centric replay).
+
+        Guards — повторяем только то, что имеет шанс дойти:
+        - уведомление живо: родитель не FAILED и не истёк (expires_at);
+        - устройство активно: постоянная ошибка гасит устройство, такие
+            доставки не воскрешаем. device_id IS NULL — sms, устройство не нужно.
+        attempts сбрасывается: это новая жизнь доставки, а не продолжение.
+        dry_run возвращает id кандидатов без изменений (FOR UPDATE держится
+        до коммита/rollback сессии).
+        """
+        base = (
+            select(NotificationDelivery.id)
+            .join(Notification, Notification.id == NotificationDelivery.notification_id)
+            .outerjoin(Device, Device.id == NotificationDelivery.device_id)
+            .where(NotificationDelivery.status == DeliveryStatus.FAILED)
+            .where(Notification.status != NotificationStatus.FAILED)
+            .where(Notification.expires_at > func.now())
+            .where(or_(NotificationDelivery.device_id.is_(None), Device.is_active.is_(True)))
+            .order_by(NotificationDelivery.updated_at)
+            .limit(limit)
+            .with_for_update(skip_locked=True, of=NotificationDelivery)
+            # of=NotificationDelivery обязателен:
+            # Postgres запрещает FOR UPDATE на nullable-стороне outer join (devices),
+            # лочим только доставки
+        )
+        if channel is not None:
+            base = base.where(NotificationDelivery.channel == channel)
+        if failed_since is not None:
+            base = base.where(NotificationDelivery.updated_at >= failed_since)
+        if dry_run:
+            return list((await self._session.execute(base)).scalars().all())
+
+        ids_cte = base.cte("requeue_ids")
+        stmt = (
+            update(NotificationDelivery)
+            .where(NotificationDelivery.id.in_(select(ids_cte.c.id)))
+            .values(
+                status=DeliveryStatus.PENDING,
+                attempts=0,
+                next_attempt_at=func.now(),
+                sending_since=None,
+                last_error=None,
+                updated_at=func.now(),
+            )
+            .returning(NotificationDelivery.id)
+        )
+        return list((await self._session.execute(stmt)).scalars().all())
 
     async def fail_pending_by_notification(
         self,
