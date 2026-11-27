@@ -110,6 +110,10 @@ class Settings(BaseSettings):
     # ----Routing rules-----
     routing_rules_path: Path = Path("config/routing_rules.yaml")
 
+    # ----Device ack----
+    # Срок жизни токена в payload push
+    ack_token_ttl_seconds: int = 172800  # 48 часов
+
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
