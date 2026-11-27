@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import secrets
 from collections.abc import Sequence
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import func, literal, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -44,16 +44,19 @@ class DeliveryRepository:
         if not targets:
             return []
         rows: list[dict[str, object]] = []
+        expires_at = datetime.now(UTC) + timedelta(seconds=ack_token_ttl_seconds)
         for channel, device_id in targets:
-            row: dict[str, object] = {
-                "notification_id": notification_id,
-                "channel": channel,
-                "device_id": device_id,
-            }
-            if channel in _PUSH_CHANNELS:
-                row["ack_token"] = secrets.token_hex(32)
-                row["ack_token_expires_at"] = func.now() + timedelta(seconds=ack_token_ttl_seconds)
-            rows.append(row)
+            is_push = channel in _PUSH_CHANNELS
+
+            rows.append(
+                {
+                    "notification_id": notification_id,
+                    "channel": channel,
+                    "device_id": device_id,
+                    "ack_token": secrets.token_hex(32) if is_push else None,
+                    "ack_token_expires_at": expires_at if is_push else None,
+                }
+            )
 
         stmt = (
             pg_insert(NotificationDelivery)
