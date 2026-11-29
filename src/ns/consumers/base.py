@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import secrets
+from datetime import UTC, datetime, timedelta
+
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ns.config import Settings
@@ -16,6 +19,7 @@ logger = get_logger(__name__)
 WORKER_BATCH_SIZE = 100
 
 _GATEWAY_ERROR = "gateway_error"
+_PUSH_CHANNELS = frozenset({DeliveryChannel.PUSH_ANDROID, DeliveryChannel.PUSH_IOS})
 
 
 class ChannelWorker:
@@ -91,8 +95,12 @@ class ChannelWorker:
                 last_error=device_error,
             )
             return
+        payload = notification.payload
+        if self._channel in _PUSH_CHANNELS:
+            ack_token = await self._ensure_ack_token(session, delivery)
+            payload = {**notification.payload, "ack_token": ack_token}
 
-        result = await self._send(recipient, notification.payload)
+        result = await self._send(recipient, payload)
         await self._apply_result(session, delivery, result)
 
     async def _recipient(
@@ -115,6 +123,34 @@ class ChannelWorker:
             return None, "device inactive"
 
         return device.push_token, None
+
+    async def _ensure_ack_token(
+        self,
+        session: AsyncSession,
+        delivery: NotificationDelivery,
+    ) -> str:
+        """Возвращает действующий ack_token доставки, при необходимости
+        генерируя новый.
+
+        Штатно токен создаётся в fanout. Перегенерация нужна для
+        операторского повтора (requeue_failed обнуляет токен) и для
+        доставок, провисевших дольше TTL. Коммитим до отправки: клиент
+        должен уметь подтвердить токен сразу после получения пуша, даже
+        если воркер упадёт между send и записью результата.
+        """
+        now = datetime.now(UTC)
+        expires_at = delivery.ack_token_expires_at
+        token = delivery.ack_token
+        if token is not None and expires_at is not None and expires_at > now:
+            return token
+
+        token = secrets.token_hex(32)
+        delivery.ack_token = token
+        delivery.ack_token_expires_at = now + timedelta(
+            seconds=self._settings.ack_token_ttl_seconds
+        )
+        await session.commit()
+        return token
 
     async def _send(
         self,

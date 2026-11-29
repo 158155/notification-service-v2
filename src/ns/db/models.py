@@ -199,6 +199,19 @@ class NotificationDelivery(Base):
     sending_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     provider_message_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # Одноразовый токен подтверждения доставки. Генерируется для push-доставок
+    # при fanout, кладётся в payload пуша. Nullable: у SMS подтверждения нет,
+    # а у старых строк токена не было. Postgres не конфликтует по NULL.
+    ack_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    ack_token_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    # Момент клиентского подтверждения (статус -> client_acked)
+    acked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -229,6 +242,8 @@ class NotificationDelivery(Base):
         # Разбор доставок по устройству при инвалидации push-токена.
         # Покрывается уникальным индексом только для запросов с notification_id.
         Index("ix_notification_deliveries_device_id", device_id),
+        # Токен подтверждения уникален: по нему ищется доставка в /device_ack.
+        UniqueConstraint("ack_token", name="uq_notification_deliveries_ack_token"),
         # Claim-запрос воркера: status='pending' AND next_attempt_at <= now().
         # Частичный индекс держится только на незавершённых строках, поэтому
         # остаётся маленьким по мере накопления истории доставок.
@@ -285,8 +300,9 @@ class Device(Base):
     deliveries: Mapped[list[NotificationDelivery]] = relationship(back_populates="device")
 
     __table_args__ = (
-        # Токен уникальный для пользователя и устройства
-        UniqueConstraint("user_id", "push_token", name="uq_devices_user_token"),
+        # Токен уникален глобально: одно устройство = один владелец
+        # Перерегистрация пользователя перезаписывает user_id через UPSERT
+        UniqueConstraint("push_token", name="uq_devices_push_token"),
     )
 
     def __repr__(self) -> str:

@@ -3,6 +3,7 @@ from __future__ import annotations
 from faststream.rabbit import RabbitBroker
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ns.config import get_settings
 from ns.db.models import NotificationStatus
 from ns.logging import get_logger
 from ns.rabbit.queues import DELIVERY_EXCHANGE
@@ -59,6 +60,7 @@ class FanoutService:
         created = await DeliveryRepository(session).insert_for_fanout(
             notification_id,
             [(target.channel, target.device_id) for target in resolved.targets],
+            ack_token_ttl_seconds=get_settings().ack_token_ttl_seconds,
         )
         # ORM присваивание, срабатывает onupdate у updated_at
         notification.status = NotificationStatus.FANOUT_DONE

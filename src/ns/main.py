@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI
 
-from ns.api import health, notifications
+from ns.api import device, device_ack, health, notifications
 from ns.config import get_settings
 from ns.db.engine import create_engine, create_session_factory
 from ns.logging import get_logger, setup_logging
@@ -75,6 +75,8 @@ def create_app() -> FastAPI:
 
     app.include_router(health.router)
     app.include_router(notifications.router)
+    app.include_router(device.router)
+    app.include_router(device_ack.router)
 
     return app
 

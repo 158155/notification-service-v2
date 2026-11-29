@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ns.db.models import Device, DevicePlatform
@@ -38,6 +39,47 @@ class DeviceRepository:
 
         stmt = stmt.order_by(Device.id)
         return (await self._session.execute(stmt)).scalars().all()
+
+    async def upsert(
+        self,
+        *,
+        user_id: int,
+        platform: DevicePlatform,
+        push_token: str,
+        app_version: str | None,
+    ) -> Device:
+        """Регистрирует токен устройства; токен - уникальный ключ.
+
+        ON CONFLICT по push_token: если на телефоне сменился пользователь,
+        строка перезаписывается (user_id, platform, app_version) и
+        is_active=true. Это гарантирует, что push не уйдёт прежнему владельцу.
+        last_seen_at обновляется при каждом запуске приложения.
+
+        Коммит делает вызывающий: репозиторий не владеет границей транзакции.
+        """
+        stmt = (
+            pg_insert(Device)
+            .values(
+                user_id=user_id,
+                platform=platform,
+                push_token=push_token,
+                app_version=app_version,
+                is_active=True,
+                last_seen_at=func.now(),
+            )
+            .on_conflict_do_update(
+                index_elements=[Device.push_token],
+                set_={
+                    "user_id": user_id,
+                    "platform": platform,
+                    "app_version": app_version,
+                    "is_active": True,
+                    "last_seen_at": func.now(),
+                },
+            )
+            .returning(Device)
+        )
+        return (await self._session.execute(stmt)).scalar_one()
 
     async def deactivate(self, device_id: int) -> bool:
         """Деактивирует устройство (пуш-токен невалиден по ответу шлюза).

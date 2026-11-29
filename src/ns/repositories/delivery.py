@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import secrets
 from collections.abc import Sequence
 from datetime import datetime, timedelta
 
@@ -18,6 +19,8 @@ from ns.db.models import (
 
 # Статусы, считающиеся успехом доставки (guard-проверка expiry-сервиса)
 SUCCESS_DELIVERY_STATUSES = (DeliveryStatus.PROVIDER_ACCEPTED, DeliveryStatus.CLIENT_ACKED)
+# Каналы, для которых нужен ack_device
+_PUSH_CHANNELS = frozenset({DeliveryChannel.PUSH_ANDROID, DeliveryChannel.PUSH_IOS})
 
 
 class DeliveryRepository:
@@ -28,21 +31,33 @@ class DeliveryRepository:
         self,
         notification_id: str,
         targets: Sequence[tuple[DeliveryChannel, int | None]],
+        *,
+        ack_token_ttl_seconds: int,
     ):
         """Создаёт попытки доставки пачкой. Возвращает только созданные строки:
         пропущенные по конфликту (повторный fanout) в RETURNING не попадают.
+
+        Для push-каналов сразу генерируется ack_token: воркер положит его
+        в payload, а /device_ack по нему найдёт доставку. Срок жизни считается
+        от fanout и заведомо больше времени до отправки.
         """
         if not targets:
             return []
+        rows: list[dict[str, object]] = []
+        for channel, device_id in targets:
+            row: dict[str, object] = {
+                "notification_id": notification_id,
+                "channel": channel,
+                "device_id": device_id,
+            }
+            if channel in _PUSH_CHANNELS:
+                row["ack_token"] = secrets.token_hex(32)
+                row["ack_token_expires_at"] = func.now() + timedelta(seconds=ack_token_ttl_seconds)
+            rows.append(row)
 
         stmt = (
             pg_insert(NotificationDelivery)
-            .values(
-                [
-                    {"notification_id": notification_id, "channel": ch, "device_id": dev}
-                    for ch, dev in targets
-                ]
-            )
+            .values(rows)
             .on_conflict_do_nothing(
                 index_elements=[
                     NotificationDelivery.notification_id,
@@ -95,6 +110,28 @@ class DeliveryRepository:
             .returning(NotificationDelivery)
         )
         return (await self._session.execute(stmt)).scalars().all()
+
+    async def ack_by_token(self, ack_token: str) -> int | None:
+        """Идемпотентно переводит доставку в client_acked по ack_token.
+
+        Один UPDATE без предварительного SELECT: токен уникален, индекс есть.
+        Условие status='provider_accepted' делает повтор и «SMS уже ушла»
+        безопасными: 0 строк без ошибки. updated_at ставим явно - Core-update
+        не триггерит onupdate. Возвращает id подтверждённой доставки или None.
+        """
+        stmt = (
+            update(NotificationDelivery)
+            .where(NotificationDelivery.ack_token == ack_token)
+            .where(NotificationDelivery.status == DeliveryStatus.PROVIDER_ACCEPTED)
+            .where(NotificationDelivery.ack_token_expires_at > func.now())
+            .values(
+                status=DeliveryStatus.CLIENT_ACKED,
+                acked_at=func.now(),
+                updated_at=func.now(),
+            )
+            .returning(NotificationDelivery.id)
+        )
+        return (await self._session.execute(stmt)).scalar_one_or_none()
 
     async def mark_delivered(
         self,
@@ -245,6 +282,8 @@ class DeliveryRepository:
                 next_attempt_at=func.now(),
                 sending_since=None,
                 last_error=None,
+                ack_token=None,
+                ack_token_expires_at=None,
                 updated_at=func.now(),
             )
             .returning(NotificationDelivery.id)
