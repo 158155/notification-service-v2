@@ -1,8 +1,8 @@
 """init
 
-Revision ID: 79005999c0e4
+Revision ID: fffdf9fd748b
 Revises:
-Create Date: 2026-10-16 10:45:33.859214
+Create Date: 2026-11-30 15:52:39.619223
 
 """
 
@@ -14,7 +14,7 @@ from alembic import op
 import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 
-revision: str = "79005999c0e4"
+revision: str = "fffdf9fd748b"
 down_revision: str | None = None
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
@@ -26,7 +26,13 @@ def upgrade() -> None:
         "devices",
         sa.Column("id", sa.BigInteger(), autoincrement=True, nullable=False),
         sa.Column("user_id", sa.BigInteger(), nullable=False),
-        sa.Column("platform", sa.Enum("android", "ios", name="device_platform"), nullable=False),
+        sa.Column(
+            "platform",
+            sa.Enum(
+                "android", "ios", name="device_platform", native_enum=False, create_constraint=True
+            ),
+            nullable=False,
+        ),
         sa.Column("push_token", sa.Text(), nullable=False),
         sa.Column("app_version", sa.String(length=32), nullable=True),
         sa.Column("is_active", sa.Boolean(), nullable=False),
@@ -38,7 +44,7 @@ def upgrade() -> None:
             nullable=False,
         ),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_devices")),
-        sa.UniqueConstraint("user_id", "push_token", name="uq_devices_user_token"),
+        sa.UniqueConstraint("push_token", name="uq_devices_push_token"),
     )
     op.create_index(op.f("ix_devices_is_active"), "devices", ["is_active"], unique=False)
     op.create_index(op.f("ix_devices_user_id"), "devices", ["user_id"], unique=False)
@@ -47,14 +53,32 @@ def upgrade() -> None:
         sa.Column("id", sa.String(length=26), nullable=False),
         sa.Column("user_id", sa.BigInteger(), nullable=False),
         sa.Column("event_type", sa.String(length=64), nullable=False),
+        sa.Column("idempotency_key", sa.String(length=128), nullable=True),
         sa.Column("payload", postgresql.JSONB(astext_type=sa.Text()), nullable=False),
         sa.Column("priority", sa.String(length=16), nullable=False),
         sa.Column(
             "status",
-            sa.Enum("pending", "fanout_done", "delivered", "failed", name="notification_status"),
+            sa.Enum(
+                "pending",
+                "fanout_done",
+                "delivered",
+                "failed",
+                name="notification_status",
+                native_enum=False,
+                create_constraint=True,
+            ),
             nullable=False,
         ),
         sa.Column("ttl_seconds", sa.Integer(), nullable=False),
+        sa.Column(
+            "expires_at",
+            sa.DateTime(timezone=True),
+            sa.Computed(
+                "(created_at AT TIME ZONE 'UTC' + ttl_seconds * INTERVAL '1 second') AT TIME ZONE 'UTC'",
+                persisted=True,
+            ),
+            nullable=False,
+        ),
         sa.Column(
             "created_at",
             sa.DateTime(timezone=True),
@@ -68,12 +92,20 @@ def upgrade() -> None:
             nullable=False,
         ),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_notifications")),
+        sa.UniqueConstraint("idempotency_key", name="uq_notifications_idempotency_key"),
     )
     op.create_index(
         op.f("ix_notifications_created_at"), "notifications", ["created_at"], unique=False
     )
     op.create_index(
         op.f("ix_notifications_event_type"), "notifications", ["event_type"], unique=False
+    )
+    op.create_index(
+        "ix_notifications_expires_at",
+        "notifications",
+        ["expires_at"],
+        unique=False,
+        postgresql_where=sa.text("status IN ('pending', 'fanout_done')"),
     )
     op.create_index(op.f("ix_notifications_status"), "notifications", ["status"], unique=False)
     op.create_index(op.f("ix_notifications_user_id"), "notifications", ["user_id"], unique=False)
@@ -88,7 +120,14 @@ def upgrade() -> None:
         sa.Column("user_id", sa.BigInteger(), nullable=False),
         sa.Column(
             "channel",
-            sa.Enum("push_android", "push_ios", "sms", name="delivery_channel"),
+            sa.Enum(
+                "push_android",
+                "push_ios",
+                "sms",
+                name="delivery_channel",
+                native_enum=False,
+                create_constraint=True,
+            ),
             nullable=False,
         ),
         sa.Column("enabled", sa.Boolean(), nullable=False),
@@ -106,7 +145,14 @@ def upgrade() -> None:
         sa.Column("notification_id", sa.String(length=26), nullable=False),
         sa.Column(
             "channel",
-            sa.Enum("push_android", "push_ios", "sms", name="delivery_channel"),
+            sa.Enum(
+                "push_android",
+                "push_ios",
+                "sms",
+                name="delivery_channel",
+                native_enum=False,
+                create_constraint=True,
+            ),
             nullable=False,
         ),
         sa.Column("device_id", sa.BigInteger(), nullable=True),
@@ -114,17 +160,30 @@ def upgrade() -> None:
             "status",
             sa.Enum(
                 "pending",
+                "sending",
                 "provider_accepted",
                 "client_acked",
                 "failed",
                 "skipped",
                 name="delivery_status",
+                native_enum=False,
+                create_constraint=True,
             ),
             nullable=False,
         ),
         sa.Column("attempts", sa.Integer(), nullable=False),
+        sa.Column(
+            "next_attempt_at",
+            sa.DateTime(timezone=True),
+            server_default=sa.text("now()"),
+            nullable=False,
+        ),
+        sa.Column("sending_since", sa.DateTime(timezone=True), nullable=True),
         sa.Column("last_error", sa.Text(), nullable=True),
         sa.Column("provider_message_id", sa.String(length=128), nullable=True),
+        sa.Column("ack_token", sa.String(length=64), nullable=True),
+        sa.Column("ack_token_expires_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("acked_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column(
             "created_at",
             sa.DateTime(timezone=True),
@@ -150,6 +209,7 @@ def upgrade() -> None:
             ondelete="CASCADE",
         ),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_notification_deliveries")),
+        sa.UniqueConstraint("ack_token", name="uq_notification_deliveries_ack_token"),
     )
     op.create_index(
         "ix_notification_deliveries_device_id",
@@ -158,10 +218,24 @@ def upgrade() -> None:
         unique=False,
     )
     op.create_index(
+        "ix_notification_deliveries_due",
+        "notification_deliveries",
+        ["next_attempt_at"],
+        unique=False,
+        postgresql_where=sa.text("status = 'pending'"),
+    )
+    op.create_index(
         op.f("ix_notification_deliveries_status"),
         "notification_deliveries",
         ["status"],
         unique=False,
+    )
+    op.create_index(
+        "ix_notification_delivery_sending_since",
+        "notification_deliveries",
+        ["sending_since"],
+        unique=False,
+        postgresql_where=sa.text("status = 'sending'"),
     )
     op.create_index(
         "uq_notification_deliveries_target",
@@ -175,21 +249,32 @@ def upgrade() -> None:
 def downgrade() -> None:
     # ### commands auto generated by Alembic - please adjust! ###
     op.drop_index("uq_notification_deliveries_target", table_name="notification_deliveries")
+    op.drop_index(
+        "ix_notification_delivery_sending_since",
+        table_name="notification_deliveries",
+        postgresql_where=sa.text("status = 'sending'"),
+    )
     op.drop_index(op.f("ix_notification_deliveries_status"), table_name="notification_deliveries")
+    op.drop_index(
+        "ix_notification_deliveries_due",
+        table_name="notification_deliveries",
+        postgresql_where=sa.text("status = 'pending'"),
+    )
     op.drop_index("ix_notification_deliveries_device_id", table_name="notification_deliveries")
     op.drop_table("notification_deliveries")
     op.drop_table("user_channel_preferences")
     op.drop_index("ix_notifications_user_id_created_at", table_name="notifications")
     op.drop_index(op.f("ix_notifications_user_id"), table_name="notifications")
     op.drop_index(op.f("ix_notifications_status"), table_name="notifications")
+    op.drop_index(
+        "ix_notifications_expires_at",
+        table_name="notifications",
+        postgresql_where=sa.text("status IN ('pending', 'fanout_done')"),
+    )
     op.drop_index(op.f("ix_notifications_event_type"), table_name="notifications")
     op.drop_index(op.f("ix_notifications_created_at"), table_name="notifications")
     op.drop_table("notifications")
     op.drop_index(op.f("ix_devices_user_id"), table_name="devices")
     op.drop_index(op.f("ix_devices_is_active"), table_name="devices")
     op.drop_table("devices")
-    op.execute("DROP TYPE IF EXISTS delivery_channel")
-    op.execute("DROP TYPE IF EXISTS delivery_status")
-    op.execute("DROP TYPE IF EXISTS notification_status")
-    op.execute("DROP TYPE IF EXISTS device_platform")
     # ### end Alembic commands ###

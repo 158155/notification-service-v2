@@ -11,8 +11,8 @@
 ## PG ENUM вместо VARCHAR + CHECK
 
 - **Дата фиксации:** 2026-10-16
-- **Статус:** отложено сознательно, не баг
-- **Зона:** `src/ns/db/models.py`, функция `sa_enum()`
+- **Статус:** решено, 2026-11-30 (ветка `feature/pg-enum-varchar-check`)
+- **Зона:** `src/ns/db/models.py` (`sa_enum()`), `migrations/versions/fffdf9fd748b_init.py`
 
 ### Суть
 
@@ -47,9 +47,9 @@
 
 Добавление переносимо. Удаление — нет.
 
-### Способ решения
+### Решение
 
-В `sa_enum()` добавить `native_enum=False, create_constraint=True`:
+В `sa_enum()` добавлено:
 
 ```python
 def sa_enum(python_enum: type[enum.Enum], *, name: str) -> Enum:
@@ -62,45 +62,73 @@ def sa_enum(python_enum: type[enum.Enum], *, name: str) -> Enum:
     )
 ```
 
-DDL при этом (проверено, работает с текущим `NAMING_CONVENTION`):
+DDL (проверено на Postgres 16 с текущим `NAMING_CONVENTION`):
 
 ```sql
-CREATE TABLE t (
-    id SERIAL NOT NULL,
-    ch VARCHAR(8),
-    CONSTRAINT pk_t PRIMARY KEY (id),
-    CONSTRAINT ck_t_delivery_channel CHECK (ch IN ('sms', 'push_ios'))
-);
+channel VARCHAR(12) NOT NULL,
+status  VARCHAR(17) NOT NULL,
+CONSTRAINT ck_notification_deliveries_delivery_channel
+    CHECK (channel IN ('push_android', 'push_ios', 'sms')),
+CONSTRAINT ck_notification_deliveries_delivery_status
+    CHECK (status IN ('pending', 'sending', 'provider_accepted', 'client_acked', 'failed', 'skipped'))
 ```
 
-Имя CHECK-констрейнта SQLAlchemy выводит сам из секции `"ck"` в `NAMING_CONVENTION`,
-руками прописывать не нужно.
+Длина `VARCHAR` берётся по самому длинному значению (`push_android`,
+`provider_accepted`), а не 8 из прежнего примера. Имя CHECK-констрейнта
+SQLAlchemy выводит сам из секции `"ck"` в `NAMING_CONVENTION`.
 
-Миграцию `init` после этого нужно перегенерировать:
+Так как в постоянную базу ничего не деплоилось, история миграций схлопнута в
+один `init` (`fffdf9fd748b`): пять старых ревизий удалены, схема сгенерирована
+заново из моделей. `DROP TYPE`-рецепт из следующей записи для новых миграций
+больше не нужен — он остаётся для случаев, когда нативные типы всё-таки
+появятся.
 
-```bash
-rm migrations/versions/*_init.py
-alembic revision --autogenerate -m "init"
-alembic upgrade head
-alembic check        # ожидаем "No new upgrade operations detected"
+### Грабли Alembic: дубли CHECK при autogenerate
+
+Alembic 1.19.2 + SQLAlchemy 2.1.6 при `native_enum=False, create_constraint=True`
+генерирует в `op.create_table()` на каждую enum-колонку **два лишних**
+`sa.CheckConstraint` вдобавок к констрейнту, который создаёт сам `sa.Enum`.
+Один из дублей получает то же имя через `op.f()`:
+
+```python
+sa.Enum(..., native_enum=False, create_constraint=True),
+sa.CheckConstraint("platform IN ('android', 'ios')", name="device_platform"),
+sa.CheckConstraint(
+    "platform IN ('android', 'ios')", name=op.f("ck_devices_device_platform")
+),
 ```
 
-### Когда делать
+`upgrade head` падает с `check constraint "ck_devices_device_platform" already
+exists`. Лечение: удалить из сгенерированного `init` все явные
+`sa.CheckConstraint`, относящиеся к enum-колонкам; inline-`sa.Enum` создаёт их
+сам. После этого `alembic check` чистый.
 
-Пока не применена ни одна миграция к постоянной базе — то есть сейчас.
-После первого деплоя это уже миграция данных, и чем дольше откладывать, тем
-дороже.
+### Проверка
+
+Двойной цикл на Postgres 16, все шаги `rc=0`:
+
+```text
+downgrade base
+upgrade head
+check            # No new upgrade operations detected
+downgrade base
+upgrade head
+check            # No new upgrade operations detected
+```
+
+В базе 5 CHECK-констрейнтов (`ck_devices_device_platform`,
+`ck_notifications_notification_status`,
+`ck_notification_deliveries_delivery_{channel,status}`,
+`ck_user_channel_preferences_delivery_channel`), нативных типов — 0.
+`pytest` — 48 passed, `mypy` и `ruff` — OK.
 
 ### Цена решения
 
-Не бесплатно, поэтому решение отложено, а не принято сразу:
-
-- добавление значения в `CHECK` требует `DROP CONSTRAINT` + `ADD CONSTRAINT`
-  со сканом таблицы под `ACCESS EXCLUSIVE`. В PG 12+ обходится через
-  `ADD CONSTRAINT ... NOT VALID` + `VALIDATE CONSTRAINT`, чтобы не блокировать запись;
-- Alembic `ALTER` для констрейнта тоже не генерирует, писать руками.
-
-Сравни с пересозданием типа на горячей таблице — несоизмеримо дешевле.
+Добавление значения в `CHECK` требует `DROP CONSTRAINT` + `ADD CONSTRAINT`
+со сканом таблицы под `ACCESS EXCLUSIVE`. В PG 12+ обходится через
+`ADD CONSTRAINT ... NOT VALID` + `VALIDATE CONSTRAINT`, чтобы не блокировать
+запись. Alembic `ALTER` для констрейнта не генерирует — писать руками.
+Это всё равно заметно дешевле пересоздания нативного типа на горячей таблице.
 
 ---
 
@@ -110,6 +138,7 @@ alembic check        # ожидаем "No new upgrade operations detected"
 - **Статус:** решено, 2026-10-16. Запись сохранена как рецепт — пригодится для будущих миграций
 - **Зона:** каждая миграция, создающая или удаляющая enum-колонки
 - **Связано с:** «PG ENUM вместо VARCHAR + CHECK» — это симптом той же причины
+- **Актуальность:** после перехода на `VARCHAR + CHECK` (2026-11-30) нативных типов в схеме нет. Рецепт оставлен на случай, если они появятся снова
 
 ### Суть
 

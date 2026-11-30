@@ -59,16 +59,19 @@ class DevicePlatform(enum.StrEnum):
 
 
 def sa_enum(python_enum: type[enum.Enum], *, name: str) -> Enum:
-    """Enum-колонка, которая хранит в БД значение (value), а не имя члена.
+    """Enum-колонка как VARCHAR + CHECK, без нативного PG-типа.
 
-    По умолчанию SQLAlchemy пишет .name — в Postgres попало бы "PUSH_ANDROID".
-    Со values_callable кладётся "push_android", то же самое, что в API
-    и в routing_rules.yaml.
+    values_callable пишет в БД value, а не name ("push_android", не
+    "PUSH_ANDROID"). native_enum=False убирает CREATE TYPE: значения
+    хранятся в VARCHAR, допустимость держит CHECK-констрейнт, имя которого
+    выводится из NAMING_CONVENTION (ck_<table>_<name>).
     """
     return Enum(
         python_enum,
         name=name,
         values_callable=lambda members: [m.value for m in members],
+        native_enum=False,
+        create_constraint=True,
     )
 
 
