@@ -182,6 +182,7 @@ class ChannelWorker:
     ) -> None:
         repo = DeliveryRepository(session)
         error = result.error or _GATEWAY_ERROR
+        delay: int | None = None
 
         if result.ok:
             outcome = "delivered"
@@ -220,7 +221,12 @@ class ChannelWorker:
             # delays[0] применяется после первой неудачи (попытка 0), поэтому
             # индекс - число уже сделанных попыток.
             outcome = "rescheduled"
-            delay = self._settings.retry_delay_for(delivery.attempts)
+            delay = self._settings.retry_delay_for(
+                delivery.attempts,
+                retry_after_seconds=result.retry_after_seconds,
+                allow_shortening=result.retry_after_overrides_config,
+            )
+
             await repo.mark_attempt_failed(
                 delivery.id,
                 last_error=error,
@@ -233,4 +239,7 @@ class ChannelWorker:
             channel=self._channel.value,
             outcome=outcome,
             attempts=delivery.attempts,
+            retry_after_seconds=result.retry_after_seconds,
+            retry_after_overrides_config=result.retry_after_overrides_config,
+            retry_delay_seconds=delay,
         )
