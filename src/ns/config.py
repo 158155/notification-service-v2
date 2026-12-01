@@ -1,9 +1,12 @@
+import math
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Literal
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+_RETRY_AFTER_FLOOR_SECONDS = 1
 
 
 class Settings(BaseSettings):
@@ -97,12 +100,31 @@ class Settings(BaseSettings):
         """Сколько попыток доставки всего, включая первую."""
         return len(self.retry_delays_seconds)
 
-    def retry_delay_for(self, attempt: int) -> int:
+    def retry_delay_for(
+        self,
+        attempt: int,
+        retry_after_seconds: float | None = None,
+        *,
+        allow_shortening: bool = False,
+    ) -> int:
         """Задержка перед попыткой номер attempt (0-based).
 
-        attempt >= числа попыток означает, что попытки исчерпаны.
+        retry_after_seconds — подсказка шлюза. allow_shortening=True (429):
+        подсказка может сократить задержку, но не ниже
+        _RETRY_AFTER_FLOOR_SECONDS. allow_shortening=False (503 и прочие):
+        конфиг — нижняя граница. Потолок в обоих случаях —
+        max(retry_delays_seconds).
         """
-        return self.retry_delays_seconds[min(attempt, len(self.retry_delays_seconds) - 1)]
+        base = self.retry_delays_seconds[min(attempt, len(self.retry_delays_seconds) - 1)]
+        if retry_after_seconds is None:
+            return base
+
+        cap = max(self.retry_delays_seconds)
+        if allow_shortening:
+            delay = max(retry_after_seconds, _RETRY_AFTER_FLOOR_SECONDS)
+        else:
+            delay = max(base, retry_after_seconds)
+        return math.ceil(min(delay, cap))
 
     # ----Notification defaults----
     default_notification_ttl_seconds: int = 60

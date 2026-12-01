@@ -19,12 +19,22 @@ class GatewayResult:
 
     ok=False + retryable=False — постоянная ошибка (невалидный токен):
     воркер закрывает доставку mark_failed без планирования повтора.
+
+    retry_after_seconds — подсказка шлюза (Retry-After), имеет смысл только
+    при ok=False + retryable=True. retry_after_overrides_config=True означает,
+    что подсказка может сократить задержку ниже конфига (429); False — конфиг
+    остаётся нижней границей (503 и прочие).
     """
 
     ok: bool
     provider_message_id: str | None = None
     error: str | None = None
     retryable: bool = False
+    # Подсказка от шлюза,  сколько ждать повтора. Только для временных ошибок
+    retry_after_seconds: float | None = None
+    # True - подсказка может сократить задержку ниже конфига (429).
+    # False - конфиг остаётся нижней границей (503 и прочие).
+    retry_after_overrides_config: bool = False
 
 
 @runtime_checkable
