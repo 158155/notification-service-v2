@@ -15,6 +15,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    false,
     func,
     text,
 )
@@ -186,6 +187,12 @@ class NotificationDelivery(Base):
         nullable=False,
         default=DeliveryStatus.PENDING,
         index=True,
+    )
+    is_fallback: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=false(),
     )
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     # Когда воркер может забрать доставку в работу. server_default = now() делает

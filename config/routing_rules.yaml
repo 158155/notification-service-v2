@@ -1,12 +1,23 @@
 event_types:
+  # SMS теперь fallback: уходит только если push не подтверждён клиентом.
   order_ready:
-    channels: [push_android, push_ios, sms]
+    channels: [push_android, push_ios]
+    fallback:
+      channel: sms
+      delay_seconds: 30
 
+  # Задержка не задана — берётся Settings.sms_fallback_delay_seconds.
   order_paid:
-    channels: [push_android, push_ios, sms]
+    channels: [push_android, push_ios]
+    fallback:
+      channel: sms
 
+  # Push-only: SMS для этого события не отправляем.
   order_shipped:
     channels: [push_android, push_ios]
 
   payment_failed:
-    channels: [push_android, push_ios, sms]
+    channels: [push_android, push_ios]
+    fallback:
+      channel: sms
+      delay_seconds: 30

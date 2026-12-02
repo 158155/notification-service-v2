@@ -566,50 +566,55 @@ fault-ответ, но для rate limit подсказка должна уме�
 
 ---
 
-## SMS отправляется параллельно с push — каскадный fallback не реализован
+## SMS-каскад: fallback после неподтверждённого push — решено
 
 - **Дата фиксации:** 2026-11-24
-- **Статус:** отложено, ждёт продуктового решения: SMS — независимый канал или fallback. Не баг: текущая модель — сознательное упрощение MVP
-- **Зона:** `config/routing_rules.yaml`, `src/ns/consumers/fanout.py`, `src/ns/services/channel_resolver.py`, `src/ns/consumers/base.py`, `src/ns/db/models.py::DeliveryStatus`
-- **Связано с:** долг №4 (агрегация Notification.status из доставок); статус `CLIENT_ACKED` в енуме уже есть, но не используется
+- **Статус:** решено, 2026-12-02 (ветка `feature/sms-fallback`)
+- **Зона:** `config/routing_rules.yaml`, `src/ns/services/routing_rules.py`, `src/ns/services/channel_resolver.py`, `src/ns/consumers/fanout.py`, `src/ns/consumers/base.py`, `src/ns/api/device_ack.py`, `src/ns/repositories/delivery.py`, `src/ns/db/models.py`
+- **Связано с:** долг №4 (агрегация Notification.status из доставок) — сознательно не входит в фичу
 
 ### Суть
 
-Fanout создаёт доставки сразу на все разрешённые каналы
-(`routing_rules.yaml` задаёт список без приоритета), воркеры разбирают их
-независимо и параллельно. Успех одного канала не влияет на другие: логики
-«остановиться при успехе» нет.
+Fanout создавал доставки сразу на все разрешённые каналы, и SMS уходила
+параллельно с push даже после успешной доставки пуша. Для платного SMS
+это расточительно.
 
-Наблюдение с живого стенда 2026-11-24: push_android доставлен успешно,
-SMS-доставка всё равно выполнена. Если SMS — платный fallback («шлём,
-только если push не дошёл»), это расточительно; если независимый
-дублирующий канал — поведение штатное. Решение за продуктом, в коде
-семантика сейчас нигде не зафиксирована.
+### Решение
 
-### Способ решения (если SMS — fallback)
+SMS переведена в fallback-канал с задержкой:
 
-Каскад с задержкой, best practice для платных каналов:
+1. В `routing_rules.yaml` у события появился блок
+   `fallback: {channel, delay_seconds?}`. Задержка по умолчанию —
+   `Settings.sms_fallback_delay_seconds` (30 с), правило может переопределить её.
+2. Fanout создаёт fallback-доставку отложенно:
+   `next_attempt_at = now() + delay`, `is_fallback=true`; kick для неё не
+   публикуется — poller заберёт позже. Задержка клампится по остатку TTL;
+   если осталось <= 1 с, fallback не создаётся.
+3. Если push-таргетов нет (нет устройств/канал выключен), fallback становится
+   обычным немедленным каналом (`is_fallback=false`, delay 0).
+4. Отмена — по `client_acked`, не по `provider_accepted`:
+   - `POST /v1/notifications/device_ack` в одной транзакции с ack переводит
+     pending-fallback уведомления в `skipped`;
+   - send-time guard в `ChannelWorker._process_one` повторно проверяет
+     `has_client_acked` перед отправкой (страховка от гонки ack/worker).
+5. Добавлено поле `notification_deliveries.is_fallback` (миграция `56d0915773a0`).
 
-1. Приоритеты/шаги в routing_rules: push первым, SMS — младший канал
-   с задержкой N секунд.
-2. Младшие доставки планируются отложенно (`next_attempt_at = now() + N`),
-   а не создаются готовыми к немедленной отправке.
-3. Отмена младших при подтверждении старшего. Ключевой нюанс:
-   `provider_accepted` — «шлюз принял», не «пользователь увидел»;
-   отменять SMS по приёму пуша спорно (push мог не дойти до устройства).
-   Правильный триггер — `client_acked` (нужен клиентский confirm-канал,
-   которого в MVP нет) либо таймаут без подтверждения.
-4. Агрегация статуса родителя (долг №4): без неё «успех push» не
-   фиксируется на уведомлении до reaper'а, и каскаду не на что опереться.
+Агрегация статуса родителя (долг №4) не входит: ранний `DELIVERED` мог бы
+осиротить ещё pending fallback. Ранний выпуск SMS при терминальном падении
+push — не в MVP.
 
-Цена: заметная фича (схема правил, планировщик, отмена, confirm-канал),
-не правка на вечер. Параллельный fanout при этом остаётся дефолтом для
-событий, где каналы независимы.
+### Проверка
 
-### Когда делать
+- `tests/test_device_routes_e2e.py::test_device_ack_cancels_pending_fallback` —
+  ack отменяет pending SMS (`skipped`, reason `fallback_cancelled_client_acked`).
+- `tests/test_consumers_e2e.py::test_fallback_skipped_when_push_acked` —
+  send-time guard не вызывает SMS-шлюз.
+- `tests/test_consumers_e2e.py::test_fallback_becomes_primary_without_push` —
+  без push SMS создаётся сразу как обычный канал.
+- `pytest` — 69 passed, `mypy .` и `ruff check .` — OK.
 
-После продуктового решения о роли SMS и перед подключением настоящего
-SMS-шлюза (пока заглушка — цена «лишних» SMS нулевая, и нагрузочный
-этап от параллельной отправки не страдает). До решения не реализовывать:
-каскад без confirm-канала пришлось бы строить на `provider_accepted`,
-что семантически неверно.
+### Осталось / ограничения
+
+- Клиенты обязаны вызывать `device_ack`, иначе SMS будет уходить всегда.
+- Метрики scheduled/cancelled/sent пока только в логах.
+- Нет агрегации `Notification.status` по доставкам (долг №4).

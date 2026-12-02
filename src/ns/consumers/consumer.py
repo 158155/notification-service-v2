@@ -60,7 +60,8 @@ def create_consumer_app(
     engine = create_engine(settings)
     session_factory = create_session_factory(engine)
     broker = create_broker(settings, fail_fast=True)
-    fanout = FanoutService(broker=broker)
+    # Настройки инжектим, чтобы тесты могли переопределять fallback-задержку.
+    fanout = FanoutService(broker=broker, settings=settings)
     redis = create_redis(settings)
 
     def _default_gateway(channel: DeliveryChannel) -> Gateway:

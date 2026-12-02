@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import secrets
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import func, literal, or_, select, update
@@ -23,6 +24,14 @@ SUCCESS_DELIVERY_STATUSES = (DeliveryStatus.PROVIDER_ACCEPTED, DeliveryStatus.CL
 _PUSH_CHANNELS = frozenset({DeliveryChannel.PUSH_ANDROID, DeliveryChannel.PUSH_IOS})
 
 
+@dataclass(frozen=True, slots=True)
+class DeliverySpec:
+    channel: DeliveryChannel
+    device_id: int | None
+    is_fallback: bool = False
+    delay_seconds: int = 0
+
+
 class DeliveryRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
@@ -30,7 +39,7 @@ class DeliveryRepository:
     async def insert_for_fanout(
         self,
         notification_id: str,
-        targets: Sequence[tuple[DeliveryChannel, int | None]],
+        targets: Sequence[DeliverySpec],
         *,
         ack_token_ttl_seconds: int,
     ):
@@ -40,19 +49,24 @@ class DeliveryRepository:
         Для push-каналов сразу генерируется ack_token: воркер положит его
         в payload, а /device_ack по нему найдёт доставку. Срок жизни считается
         от fanout и заведомо больше времени до отправки.
+
+        next_attempt_at задаётся явно: для обычных доставок — now(), для
+        fallback — now() + delay_seconds, чтобы poller забрал их позже.
         """
         if not targets:
             return []
         rows: list[dict[str, object]] = []
         expires_at = datetime.now(UTC) + timedelta(seconds=ack_token_ttl_seconds)
-        for channel, device_id in targets:
-            is_push = channel in _PUSH_CHANNELS
+        for target in targets:
+            is_push = target.channel in _PUSH_CHANNELS
 
             rows.append(
                 {
                     "notification_id": notification_id,
-                    "channel": channel,
-                    "device_id": device_id,
+                    "channel": target.channel,
+                    "device_id": target.device_id,
+                    "is_fallback": target.is_fallback,
+                    "next_attempt_at": func.now() + timedelta(seconds=target.delay_seconds),
                     "ack_token": secrets.token_hex(32) if is_push else None,
                     "ack_token_expires_at": expires_at if is_push else None,
                 }
@@ -114,7 +128,7 @@ class DeliveryRepository:
         )
         return (await self._session.execute(stmt)).scalars().all()
 
-    async def ack_by_token(self, ack_token: str) -> int | None:
+    async def ack_by_token(self, ack_token: str) -> NotificationDelivery | None:
         """Идемпотентно переводит доставку в client_acked по ack_token.
 
         Один UPDATE без предварительного SELECT: токен уникален, индекс есть.
@@ -132,9 +146,48 @@ class DeliveryRepository:
                 acked_at=func.now(),
                 updated_at=func.now(),
             )
-            .returning(NotificationDelivery.id)
+            .returning(NotificationDelivery)
         )
         return (await self._session.execute(stmt)).scalar_one_or_none()
+
+    async def cancel_pending_fallbacks(
+        self,
+        notification_id: str,
+        *,
+        reason: str,
+    ) -> int:
+        """
+        Отменяет отложенные fallback-доставки уведомления: pending -> skipped.
+
+        Вызывается при client_acked: старший канал подтверждён, платный
+        fallback больше не нужен. Уже отправленные (sending/provider_accepted)
+        не трогаем. Возвращает число отменённых строк.
+        """
+        stmt = (
+            update(NotificationDelivery)
+            .where(NotificationDelivery.notification_id == notification_id)
+            .where(NotificationDelivery.is_fallback.is_(True))
+            .where(NotificationDelivery.status == DeliveryStatus.PENDING)
+            .values(
+                status=DeliveryStatus.SKIPPED,
+                last_error=reason,
+                sending_since=None,
+                updated_at=func.now(),
+            )
+            .returning(NotificationDelivery.id)
+        )
+        rows = (await self._session.execute(stmt)).scalars().all()
+        return len(rows)
+
+    async def has_client_acked(self, notification_id: str) -> bool:
+        """Есть ли у уведомления хотябы одна доставка в client_acked"""
+        stmt = (
+            select(NotificationDelivery.id)
+            .where(NotificationDelivery.notification_id == notification_id)
+            .where(NotificationDelivery.status == DeliveryStatus.CLIENT_ACKED)
+            .limit(1)
+        )
+        return (await self._session.execute(stmt)).scalar_one_or_none() is not None
 
     async def mark_delivered(
         self,
@@ -191,6 +244,20 @@ class DeliveryRepository:
         delivery.attempts += 1
         delivery.status = DeliveryStatus.FAILED
         delivery.last_error = last_error
+        delivery.sending_since = None
+
+    async def mark_skipped(
+        self,
+        delivery_id: int,
+        *,
+        reason: str,
+    ) -> None:
+        """Терминальный skipped без учета попытки.
+        Используется, когда fallback доставка была отменена подтверждением
+        старшего канала без попытки отправки"""
+        delivery = await self._get(delivery_id)
+        delivery.status = DeliveryStatus.SKIPPED
+        delivery.last_error = reason
         delivery.sending_since = None
 
     async def requeue_with_delay(

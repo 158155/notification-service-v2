@@ -87,6 +87,26 @@ class ChannelWorker:
             )
             return
 
+        repo = DeliveryRepository(session)
+
+        # Не отправляем после ttl: reaper мог ещё не успеть закрыть уведомление
+        if notification.expires_at <= datetime.now(UTC):
+            await repo.mark_failed(delivery.id, last_error="notification_expired")
+            return
+        # fallback отправляем, только если push не подтверждён клиентом
+        if delivery.is_fallback and await repo.has_client_acked(delivery.notification_id):
+            await repo.mark_skipped(
+                delivery.id,
+                reason="fallback_cancelled_client_acked",
+            )
+            logger.info(
+                "fallback_cancelled_client_acked",
+                delivery_id=delivery.id,
+                notification_id=delivery.notification_id,
+                channel=self._channel.value,
+            )
+            return
+
         recipient, device_error = await self._recipient(session, delivery)
         if device_error is not None:
             # Постоянная ошибка. Ретраить не нужно. Устройства нет
