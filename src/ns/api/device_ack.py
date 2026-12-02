@@ -22,12 +22,29 @@ async def device_ack(body: DeviceAckRequest, session: SessionDep) -> Response:
     Всегда 204: неизвестный/просроченный токен, чужой статус, повтор
     - это не ошибка клиента, а no-op. Так эндпоинт
     идемпотентен и не раскрывает существование доставки перебором.
+
+    Успешный ack отменяет отложенный SMS-fallback этого уведомления:
+    старший канал подтверждён, платный канал больше не нужен.
     """
-    delivery_id = await DeliveryRepository(session).ack_by_token(body.ack_token)
+    repo = DeliveryRepository(session)
+    acked = await repo.ack_by_token(body.ack_token)
+
+    cancelled = 0
+    if acked is not None:
+        # Атомарная отмена в той же транзакции, что и ack
+        cancelled = await repo.cancel_pending_fallbacks(
+            acked.notification_id,
+            reason="fallback_cancelled_client_acked",
+        )
     await session.commit()
 
-    if delivery_id is not None:
-        logger.info("delivery_client_acked", delivery_id=delivery_id)
+    if acked is not None:
+        logger.info(
+            "delivery_client_acked",
+            delivery_id=acked.id,
+            notification_id=acked.notification_id,
+            fallbacks_cancelled=cancelled,
+        )
     else:
         logger.info("delivery_client_acked_noop")
     return Response(status_code=status.HTTP_204_NO_CONTENT)

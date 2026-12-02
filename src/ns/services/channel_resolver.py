@@ -4,10 +4,11 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Final
 
+from ns.config import Settings
 from ns.db.models import DeliveryChannel, DevicePlatform
 from ns.repositories.device import DeviceRepository
 from ns.repositories.preferences import PreferencesRepository
-from ns.services.routing_rules import channels_for
+from ns.services.routing_rules import rule_for
 
 
 class SkippedReason(StrEnum):
@@ -23,6 +24,8 @@ class ResolvedTarget:
 
     channel: DeliveryChannel
     device_id: int | None
+    is_fallback: bool = False
+    delay_seconds: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,9 +55,11 @@ class ChannelResolver:
         self,
         preferences: PreferencesRepository,
         devices: DeviceRepository,
+        settings: Settings,
     ) -> None:
         self._preferences = preferences
         self._devices = devices
+        self._settings = settings
 
     async def resolve(self, *, user_id: int, event_type: str) -> ResolveResult:
         """
@@ -63,12 +68,14 @@ class ChannelResolver:
         - канал отключён пользователем -> skipped (disabled_by_prefs)
         - push-канал без активных устройств платформы -> skipped (no_devices)
         - канал без устройств (sms) -> один таргет без device_id
+        - fallback добавляется отложенным, только если есть push-таргет;
+          иначе он становится обычным немедленным каналом
 
         UnknownEventTypeError пробрасывается наверх: API уже валидирует
         event_type (422), а consumer при рассинхроне правил спаркует сообщение.
         """
 
-        channels = channels_for(event_type)
+        rule = rule_for(event_type)
 
         prefs = await self._preferences.get_by_user(user_id)
         disabled = {p.channel for p in prefs if not p.enabled}
@@ -76,7 +83,7 @@ class ChannelResolver:
         targets: list[ResolvedTarget] = []
         skipped: list[SkippedChannel] = []
 
-        for channel in channels:
+        for channel in rule.channels:
             if channel in disabled:
                 skipped.append(
                     SkippedChannel(channel=channel, reason=SkippedReason.DISABLED_BY_PREFS)
@@ -94,5 +101,28 @@ class ChannelResolver:
                 continue
 
             targets.extend(ResolvedTarget(channel=channel, device_id=d.id) for d in devices)
+
+        fallback = rule.fallback
+        if fallback is not None:
+            if fallback.channel in disabled:
+                skipped.append(
+                    SkippedChannel(
+                        channel=fallback.channel,
+                        reason=SkippedReason.DISABLED_BY_PREFS,
+                    )
+                )
+            else:
+                has_push_target = any(target.channel in PLATFORM_BY_CHANNEL for target in targets)
+                delay = fallback.delay_seconds
+                if delay is None:
+                    delay = self._settings.sms_fallback_delay_seconds
+                targets.append(
+                    ResolvedTarget(
+                        channel=fallback.channel,
+                        device_id=None,
+                        is_fallback=has_push_target,
+                        delay_seconds=delay if has_push_target else 0,
+                    )
+                )
 
         return ResolveResult(targets=tuple(targets), skipped=tuple(skipped))

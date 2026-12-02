@@ -128,6 +128,7 @@ class Settings(BaseSettings):
 
     # ----Notification defaults----
     default_notification_ttl_seconds: int = 60
+    sms_fallback_delay_seconds: int = Field(default=30, ge=0)
 
     # ----Routing rules-----
     routing_rules_path: Path = Path("config/routing_rules.yaml")
