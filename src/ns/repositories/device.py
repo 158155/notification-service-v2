@@ -47,6 +47,7 @@ class DeviceRepository:
         platform: DevicePlatform,
         push_token: str,
         app_version: str | None,
+        push_enabled: bool | None = None,
     ) -> Device:
         """Регистрирует токен устройства; токен - уникальный ключ.
 
@@ -54,6 +55,11 @@ class DeviceRepository:
         строка перезаписывается (user_id, platform, app_version) и
         is_active=true. Это гарантирует, что push не уйдёт прежнему владельцу.
         last_seen_at обновляется при каждом запуске приложения.
+
+        push_enabled:
+        - None при создании -> true;
+        - None при обновлении -> сохранённое значение не меняется;
+        - true/false -> значение перезаписывается.
 
         Коммит делает вызывающий: репозиторий не владеет границей транзакции.
         """
@@ -66,6 +72,7 @@ class DeviceRepository:
                 app_version=app_version,
                 is_active=True,
                 last_seen_at=func.now(),
+                push_enabled=True if push_enabled is None else push_enabled,
             )
             .on_conflict_do_update(
                 index_elements=[Device.push_token],
@@ -75,6 +82,7 @@ class DeviceRepository:
                     "app_version": app_version,
                     "is_active": True,
                     "last_seen_at": func.now(),
+                    **({"push_enabled": push_enabled} if push_enabled is not None else {}),
                 },
             )
             .returning(Device)
