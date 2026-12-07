@@ -21,6 +21,9 @@ class DeviceRegisterRequest(BaseModel):
     platform: DevicePlatform
     token: str = Field(min_length=1, max_length=512)
     app_version: str | None = Field(default=None, max_length=32)
+    # None - клиент не передал поле: при обновлении не меняем текущее значение
+    # при регистрации усройства считаем True
+    push_enabled: bool | None = None
 
 
 class DeviceRegisterResponse(BaseModel):
@@ -36,6 +39,7 @@ class DeviceRegisterResponse(BaseModel):
     user_id: int
     platform: DevicePlatform
     is_active: bool
+    push_enabled: bool
     last_seen_at: datetime | None
 
 

@@ -16,6 +16,7 @@ class SkippedReason(StrEnum):
 
     DISABLED_BY_PREFS = "disabled_by_prefs"
     NO_DEVICE = "no_device"
+    PUSH_DISABLED = "push_disabled"
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,6 +68,8 @@ class ChannelResolver:
 
         - канал отключён пользователем -> skipped (disabled_by_prefs)
         - push-канал без активных устройств платформы -> skipped (no_devices)
+        - push-канал есть, но все устройства с push_enabled=false ->
+          skipped (push_disabled)
         - канал без устройств (sms) -> один таргет без device_id
         - fallback добавляется отложенным, только если есть push-таргет;
           иначе он становится обычным немедленным каналом
@@ -100,7 +103,12 @@ class ChannelResolver:
                 skipped.append(SkippedChannel(channel=channel, reason=SkippedReason.NO_DEVICE))
                 continue
 
-            targets.extend(ResolvedTarget(channel=channel, device_id=d.id) for d in devices)
+            enabled = [device for device in devices if device.push_enabled]
+            if not enabled:
+                skipped.append(SkippedChannel(channel=channel, reason=SkippedReason.PUSH_DISABLED))
+                continue
+
+            targets.extend(ResolvedTarget(channel=channel, device_id=d.id) for d in enabled)
 
         fallback = rule.fallback
         if fallback is not None:

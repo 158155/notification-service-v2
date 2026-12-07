@@ -107,6 +107,24 @@ class ChannelWorker:
             )
             return
 
+        # Push выключили уже после fanout: шлюз не дергаем,
+        # доставку закрываем без засчитывания попытки
+        if delivery.device_id is not None:
+            device = await DeviceRepository(session).get_by_id(delivery.device_id)
+            if device is not None and not device.push_enabled:
+                await repo.mark_skipped(
+                    delivery.id,
+                    reason="push_disabled",
+                )
+                logger.info(
+                    "delivery_skipped",
+                    delivery_id=delivery.id,
+                    notification_id=delivery.notification_id,
+                    channel=self._channel.value,
+                    reason="push_disabled",
+                )
+                return
+
         recipient, device_error = await self._recipient(session, delivery)
         if device_error is not None:
             # Постоянная ошибка. Ретраить не нужно. Устройства нет
