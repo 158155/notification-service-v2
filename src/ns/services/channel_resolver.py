@@ -31,10 +31,14 @@ class ResolvedTarget:
 
 @dataclass(frozen=True, slots=True)
 class SkippedChannel:
-    """Канал из правила, который не доставлен. Пока только для логов"""
+    """Канал из правила, который не доставлен
+    Сохраняется в notification_deliveries как terminal skipped. device_id есть
+    только у платформенных каналов, где известна конкретная установка.
+    """
 
     channel: DeliveryChannel
     reason: SkippedReason
+    device_id: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,10 +70,12 @@ class ChannelResolver:
         """
         rules ∩ prefs ∩ devices.
 
-        - канал отключён пользователем -> skipped (disabled_by_prefs)
+        - канал отключён пользователем -> skipped (disabled_by_prefs);
+          для платформенного канала - по строке на активное устройство, без
+          устройств - одна channel-level строка
         - push-канал без активных устройств платформы -> skipped (no_devices)
-        - push-канал есть, но все устройства с push_enabled=false ->
-          skipped (push_disabled)
+        - push-канал: включенные устройства -> targets, выключенные ->
+          skipped (push_disabled) с device_id
         - канал без устройств (sms) -> один таргет без device_id
         - fallback добавляется отложенным, только если есть push-таргет;
           иначе он становится обычным немедленным каналом
@@ -87,13 +93,16 @@ class ChannelResolver:
         skipped: list[SkippedChannel] = []
 
         for channel in rule.channels:
+            platform = PLATFORM_BY_CHANNEL.get(channel)
+
             if channel in disabled:
-                skipped.append(
-                    SkippedChannel(channel=channel, reason=SkippedReason.DISABLED_BY_PREFS)
+                skipped.extend(
+                    await self._skipped_for_channel(
+                        user_id=user_id, channel=channel, reason=SkippedReason.DISABLED_BY_PREFS
+                    )
                 )
                 continue
 
-            platform = PLATFORM_BY_CHANNEL.get(channel)
             if platform is None:
                 targets.append(ResolvedTarget(channel=channel, device_id=None))
                 continue
@@ -103,18 +112,24 @@ class ChannelResolver:
                 skipped.append(SkippedChannel(channel=channel, reason=SkippedReason.NO_DEVICE))
                 continue
 
-            enabled = [device for device in devices if device.push_enabled]
-            if not enabled:
-                skipped.append(SkippedChannel(channel=channel, reason=SkippedReason.PUSH_DISABLED))
-                continue
-
-            targets.extend(ResolvedTarget(channel=channel, device_id=d.id) for d in enabled)
+            for device in devices:
+                if device.push_enabled:
+                    targets.append(ResolvedTarget(channel=channel, device_id=device.id))
+                else:
+                    skipped.append(
+                        SkippedChannel(
+                            channel=channel,
+                            reason=SkippedReason.PUSH_DISABLED,
+                            device_id=device.id,
+                        )
+                    )
 
         fallback = rule.fallback
         if fallback is not None:
             if fallback.channel in disabled:
-                skipped.append(
-                    SkippedChannel(
+                skipped.extend(
+                    await self._skipped_for_channel(
+                        user_id=user_id,
                         channel=fallback.channel,
                         reason=SkippedReason.DISABLED_BY_PREFS,
                     )
@@ -134,3 +149,24 @@ class ChannelResolver:
                 )
 
         return ResolveResult(targets=tuple(targets), skipped=tuple(skipped))
+
+    async def _skipped_for_channel(
+        self,
+        *,
+        user_id: int,
+        channel: DeliveryChannel,
+        reason: SkippedReason,
+    ) -> list[SkippedChannel]:
+        """Skipped-строки канала, per-device для платформенных, иначе channel-level"""
+        platform = PLATFORM_BY_CHANNEL.get(channel)
+        if platform is None:
+            return [SkippedChannel(channel=channel, reason=reason)]
+
+        devices = await self._devices.get_active_by_user(user_id, platform)
+        if not devices:
+            return [SkippedChannel(channel=channel, reason=reason)]
+
+        return [
+            SkippedChannel(channel=channel, reason=reason, device_id=device.id)
+            for device in devices
+        ]

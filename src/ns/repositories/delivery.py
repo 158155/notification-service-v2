@@ -30,6 +30,7 @@ class DeliverySpec:
     device_id: int | None
     is_fallback: bool = False
     delay_seconds: int = 0
+    skipped_reason: str | None = None
 
 
 class DeliveryRepository:
@@ -52,12 +53,16 @@ class DeliveryRepository:
 
         next_attempt_at задаётся явно: для обычных доставок — now(), для
         fallback — now() + delay_seconds, чтобы poller забрал их позже.
+
+        Строки с skipped_reason создаются сразу терминальными: status=skipped,
+        attempts=0, last_error=reason, без ack_token. Воркер их не забирает
         """
         if not targets:
             return []
         rows: list[dict[str, object]] = []
         expires_at = datetime.now(UTC) + timedelta(seconds=ack_token_ttl_seconds)
         for target in targets:
+            is_skipped = target.skipped_reason is not None
             is_push = target.channel in _PUSH_CHANNELS
 
             rows.append(
@@ -65,10 +70,17 @@ class DeliveryRepository:
                     "notification_id": notification_id,
                     "channel": target.channel,
                     "device_id": target.device_id,
-                    "is_fallback": target.is_fallback,
-                    "next_attempt_at": func.now() + timedelta(seconds=target.delay_seconds),
-                    "ack_token": secrets.token_hex(32) if is_push else None,
-                    "ack_token_expires_at": expires_at if is_push else None,
+                    "status": DeliveryStatus.SKIPPED if is_skipped else DeliveryStatus.PENDING,
+                    "is_fallback": False if is_skipped else target.is_fallback,
+                    "attempts": 0,
+                    "last_error": target.skipped_reason,
+                    "next_attempt_at": (
+                        func.now()
+                        if is_skipped
+                        else func.now() + timedelta(seconds=target.delay_seconds)
+                    ),
+                    "ack_token": (None if is_skipped or not is_push else secrets.token_hex(32)),
+                    "ack_token_expires_at": (None if is_skipped or not is_push else expires_at),
                 }
             )
 

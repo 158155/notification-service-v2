@@ -6,7 +6,7 @@ from faststream.rabbit import RabbitBroker
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ns.config import Settings
-from ns.db.models import NotificationStatus
+from ns.db.models import DeliveryStatus, NotificationStatus
 from ns.logging import get_logger
 from ns.rabbit.queues import DELIVERY_EXCHANGE
 from ns.repositories.delivery import DeliveryRepository, DeliverySpec
@@ -63,6 +63,7 @@ class FanoutService:
                 notification_id=notification_id,
                 channel=skipped.channel.value,
                 reason=skipped.reason.value,
+                device_id=skipped.device_id,
             )
 
         # Остаток жизни уведомления: fallback нельзя планировать за expires_at.
@@ -98,6 +99,15 @@ class FanoutService:
                 )
             )
 
+        specs.extend(
+            DeliverySpec(
+                channel=skipped.channel,
+                device_id=skipped.device_id,
+                skipped_reason=skipped.reason.value,
+            )
+            for skipped in resolved.skipped
+        )
+
         created = await DeliveryRepository(session).insert_for_fanout(
             notification_id,
             specs,
@@ -108,6 +118,9 @@ class FanoutService:
         await session.commit()
 
         for delivery in created:
+            # Skipped-строки терминальные: воркер не забирает их, kick не нужен
+            if delivery.status is DeliveryStatus.SKIPPED:
+                continue
             # Fallback не будим kick'ом: poller заберёт его по next_attempt_at.
             if delivery.is_fallback:
                 continue
