@@ -4,7 +4,7 @@ event_types:
     channels: [push_android, push_ios]
     fallback:
       channel: sms
-      delay_seconds: 30
+      delay_seconds: 120
 
   # Задержка не задана — берётся Settings.sms_fallback_delay_seconds.
   order_paid:
@@ -20,4 +20,4 @@ event_types:
     channels: [push_android, push_ios]
     fallback:
       channel: sms
-      delay_seconds: 30
+      delay_seconds: 120

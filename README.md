@@ -97,6 +97,12 @@ SMS-fallback создаётся отложенно (`SMS_FALLBACK_DELAY_SECONDS`
 с включённым push, SMS остаётся отложенным fallback'ом; если включённых
 push-устройств нет — SMS уходит сразу.
 
+Пропущенные каналы не теряются: для них создаётся терминальная доставка
+`status=skipped`, причина лежит в `last_error` (`push_disabled`, `no_device`,
+`disabled_by_prefs`). Для `push_disabled` и `disabled_by_prefs` строка
+создаётся на каждое активное устройство, для `no_device` — одна на канал с
+`device_id=NULL`.
+
 ### Устройства
 
 `PUT /v1/devices` (нужен `X-Internal-Secret`). UPSERT по push-токену:
