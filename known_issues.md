@@ -91,11 +91,9 @@ Alembic 1.19.2 + SQLAlchemy 2.1.6 при `native_enum=False, create_constraint=T
 Один из дублей получает то же имя через `op.f()`:
 
 ```python
-sa.Enum(..., native_enum=False, create_constraint=True),
-sa.CheckConstraint("platform IN ('android', 'ios')", name="device_platform"),
-sa.CheckConstraint(
-    "platform IN ('android', 'ios')", name=op.f("ck_devices_device_platform")
-),
+(sa.Enum(..., native_enum=False, create_constraint=True),)
+(sa.CheckConstraint("platform IN ('android', 'ios')", name="device_platform"),)
+(sa.CheckConstraint("platform IN ('android', 'ios')", name=op.f("ck_devices_device_platform")),)
 ```
 
 `upgrade head` падает с `check constraint "ck_devices_device_platform" already
@@ -618,3 +616,91 @@ push — не в MVP.
 - Клиенты обязаны вызывать `device_ack`, иначе SMS будет уходить всегда.
 - Метрики scheduled/cancelled/sent пока только в логах.
 - Нет агрегации `Notification.status` по доставкам (долг №4).
+
+---
+
+## Пропущенные каналы не попадают в `notification_deliveries`: причина только в логах
+
+- **Дата фиксации:** 2026-12-07
+- **Статус:** реализовано 2026-12-08
+- **Зона:** `src/ns/services/channel_resolver.py`, `src/ns/consumers/fanout.py`, `src/ns/repositories/delivery.py`, `src/ns/services/expiry.py`
+- **Связано с:** `push-pref-plan.md` (push_enabled), `sms-fallback.md`, долг №4 (агрегация `Notification.status`)
+
+### Суть
+
+Сценарий: событие без fallback (например, `order_shipped`), у пользователя
+все устройства с `push_enabled=false`.
+
+1. `ChannelResolver` не создаёт push-таргеты: канал уходит в `skipped` с
+   причиной `push_disabled`.
+2. Fallback у события нет, поэтому `FanoutService` создаёт **0 доставок**.
+3. Уведомление остаётся в `fanout_done`.
+4. По TTL reaper не находит успешных доставок и ставит уведомлению `failed`.
+
+В `notification_deliveries` при этом нет ни одной строки. Реальная причина —
+«push выключен пользователем» — остаётся только в логе
+`fanout_channel_skipped` с `reason=push_disabled`. Снаружи `failed` выглядит
+как «доставка провалилась», хотя попытки не было вообще.
+
+Та же проблема у причин `no_device` и `disabled_by_prefs`: они сейчас живут
+только в логах и не сохраняются в истории доставок.
+
+### Решение
+
+Создавать терминальную строку доставки для каждого пропущенного канала:
+
+- `status = skipped`;
+- `last_error` = причина (`push_disabled`, `no_device`, `disabled_by_prefs`);
+- `attempts = 0`;
+- `device_id` — конкретное устройство, если причина к нему привязана.
+
+Гранулярность:
+
+- `push_disabled` — отдельная skipped-строка на каждое выключенное устройство;
+- `disabled_by_prefs` — на каждое активное устройство канала; если устройств
+  нет, одна channel-level строка с `device_id=NULL`;
+- `no_device` — одна channel-level строка на канал с `device_id=NULL`;
+- смешанный случай: для включённых устройств создаются обычные push-доставки,
+  для выключенных — отдельные skipped-строки. Устройства независимы, у каждого
+  зарегистрированного устройства должна быть отметка о доставке.
+
+Строка создаётся сразу терминальной: воркер её не claim'ит, шлюз не
+вызывается. Вставка идёт через `insert_for_fanout` с `ON CONFLICT`, поэтому
+повторный fanout не создаёт дублей.
+
+### Подтверждённые решения (2026-12-07)
+
+1. **`Notification.status` остаётся `failed`.** Enum не расширяем: reaper
+   по-прежнему ставит `failed`, потому что успешной доставки нет. Причина
+   теперь видна в `notification_deliveries`.
+2. **Гранулярность — на устройство.** Для `push_disabled` создаём skipped-строку
+   на каждое выключенное устройство, а не одну на канал. Это нужно для
+   аналитики.
+3. **Распространить на все причины skip:** `push_disabled`, `no_device`,
+   `disabled_by_prefs`.
+4. **Смешанные устройства.** Skipped-строки создаются и тогда, когда часть
+   устройств включена: у каждого устройства должна быть своя отметка о
+   доставке.
+
+### Реализация (2026-12-08)
+
+- `SkippedChannel` получил `device_id`; резолвер эмитит skipped отдельно по
+  устройствам для `push_disabled` и `disabled_by_prefs`, а `no_device` и
+  каналы без устройств остаются channel-level.
+- `DeliverySpec.skipped_reason` и `insert_for_fanout` создают терминальные
+  `skipped`-строки: `attempts=0`, `last_error=reason`, без `ack_token`.
+- `FanoutService` передаёт skipped в `insert_for_fanout` и не публикует для
+  них kick.
+- Схема БД не менялась: используются существующие `delivery_status.skipped`,
+  `last_error` и уникальный индекс.
+- Добавлены consumer-тесты на все причины, per-device/канальную
+  гранулярность, идемпотентность, терминальность и закрытие уведомления
+  reaper'ом. Итог: `pytest tests/test_consumers_e2e.py -q` — `18 passed`,
+  `ruff check .` и `mypy .` — без ошибок.
+
+### Почему это не сделали в фиче `push_enabled`
+
+Фича `push_enabled` сознательно ограничилась фильтрацией таргетов и worker
+guard. Изменение fanout, чтобы он создавал `skipped`-доставки для каналов без
+таргетов, затрагивает идемпотентность fanout, поведение reaper и семантику
+статуса уведомления — это отдельная доработка с продуктовым решением.
