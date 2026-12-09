@@ -238,22 +238,15 @@ async def upsert(
 ```python
 devices = await self._devices.get_active_by_user(user_id, platform)
 if not devices:
-    skipped.append(
-        SkippedChannel(channel=channel, reason=SkippedReason.NO_DEVICE)
-    )
+    skipped.append(SkippedChannel(channel=channel, reason=SkippedReason.NO_DEVICE))
     continue
 
 enabled = [device for device in devices if device.push_enabled]
 if not enabled:
-    skipped.append(
-        SkippedChannel(channel=channel, reason=SkippedReason.PUSH_DISABLED)
-    )
+    skipped.append(SkippedChannel(channel=channel, reason=SkippedReason.PUSH_DISABLED))
     continue
 
-targets.extend(
-    ResolvedTarget(channel=channel, device_id=device.id)
-    for device in enabled
-)
+targets.extend(ResolvedTarget(channel=channel, device_id=device.id) for device in enabled)
 ```
 
 `DeviceRepository.get_active_by_user` менять не нужно: он по-прежнему отдаёт
