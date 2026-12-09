@@ -58,6 +58,15 @@ class Settings(BaseSettings):
     consumer_metrics_interval_seconds: int = 30
     app_version: str = "dev"
 
+    # ----Fanout recovery----
+    # Возраст pending-уведомления, после которого poller переопубликовывает
+    # его в ns.ingest. Должен быть заметно больше нормальной задержки fanout
+    # и интервала опроса: свежие pending — это нормальная гонка commit→publish.
+    fanout_republish_delay_seconds: float = Field(default=15, gt=0)
+    # Как часто poller просыпается (sleep-first: брокер стартует после lifespan)
+    fanout_republish_interval_seconds: float = Field(default=5, gt=0)
+    # Количество застрявших уведомление за один проход
+    fanout_republish_batch_size: int = Field(default=100, ge=1)
     # ----Auth----
     internal_api_secret: str
 
