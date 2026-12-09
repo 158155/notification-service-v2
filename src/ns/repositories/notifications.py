@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from datetime import timedelta
 from typing import Any
 
 from sqlalchemy import func, select
@@ -126,3 +127,25 @@ class NotificationRepository:
         )
         result = await self._session.execute(stmt)
         return result.scalars().all()
+
+    async def find_stale_pending(
+        self,
+        *,
+        older_than_seconds: float,
+        limit: int,
+    ) -> Sequence[str]:
+        """id уведомлений, застрявших в pending дольше порога.
+
+        Кандидаты на переопубликацию в ingest: commit прошёл, а publish,
+        вероятно, потерялся. Только чтение: статус меняет fanout, а не poller.
+        Сортировка по created_at — сначала самые старые; индекс по created_at
+        уже есть (ix_notifications_created_at).
+        """
+        stmt = (
+            select(Notification.id)
+            .where(Notification.status == NotificationStatus.PENDING)
+            .where(Notification.created_at < func.now() - timedelta(seconds=older_than_seconds))
+            .order_by(Notification.created_at)
+            .limit(limit)
+        )
+        return list((await self._session.execute(stmt)).scalars().all())

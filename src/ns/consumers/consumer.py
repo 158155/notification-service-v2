@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from ns.config import Settings
 from ns.consumers.base import ChannelWorker
 from ns.consumers.fanout import FanoutService
+from ns.consumers.republisher import NotificationRepublisher
 from ns.db.engine import create_engine, create_session_factory
 from ns.db.models import DeliveryChannel, DeliveryStatus, NotificationDelivery
 from ns.gateways.apns import ApnsGateway
@@ -63,6 +64,7 @@ def create_consumer_app(
     # Настройки инжектим, чтобы тесты могли переопределять fallback-задержку.
     fanout = FanoutService(broker=broker, settings=settings)
     redis = create_redis(settings)
+    republisher = NotificationRepublisher(broker=broker, redis=redis, settings=settings)
 
     def _default_gateway(channel: DeliveryChannel) -> Gateway:
         if channel is DeliveryChannel.PUSH_ANDROID:
@@ -92,6 +94,15 @@ def create_consumer_app(
         tasks.append(asyncio.create_task(_reaper(session_factory, reaper_interval)))
         tasks.append(asyncio.create_task(_heartbeat(redis, settings)))
         tasks.append(asyncio.create_task(_metrics(session_factory, broker, redis, settings)))
+        tasks.append(
+            asyncio.create_task(
+                _fanout_republisher(
+                    republisher,
+                    session_factory,
+                    settings.fanout_republish_interval_seconds,
+                )
+            )
+        )
         yield
         for task in tasks:
             task.cancel()
@@ -239,6 +250,27 @@ async def _poller(
         if processed == 0:
             await asyncio.sleep(interval)
         # processed >0 - нормальная работа, разгребаем бэклог без паузы
+
+
+async def _fanout_republisher(
+    republisher: NotificationRepublisher,
+    session_factory: async_sessionmaker[AsyncSession],
+    interval: float,
+) -> None:
+    """Цикл лечения потерянных ingest-публикаций.
+    sleep-first: брокер стартует после входа в lifespan, поэтому первый
+    publish раньше этого, упал бы с IncorrectState
+    """
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            async with session_factory() as session:
+                republished = await republisher.run_once(session)
+        except Exception:
+            logger.exception("fanout_republisher_failed")
+            continue
+        if republished:
+            logger.info("fanout_republish_batch", count=republished)
 
 
 async def _reaper(
