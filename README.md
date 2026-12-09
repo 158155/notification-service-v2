@@ -32,6 +32,9 @@ RabbitMQ (FastStream), structlog. Управление зависимостям�
 - `RETRY_DELAYS_SECONDS=5,15,60` — задержки между попытками; число попыток =
   длина списка, отдельного лимита нет;
 - `WORKER_POLL_INTERVAL_SECONDS=1.0`, `REAPER_INTERVAL_SECONDS=30.0`;
+- `FANOUT_REPUBLISH_DELAY_SECONDS=15`, `FANOUT_REPUBLISH_INTERVAL_SECONDS=5`,
+  `FANOUT_REPUBLISH_BATCH_SIZE=100` — poller, переопубликовывающий уведомления,
+  застрявшие в `pending` дольше порога (лечение потерянного publish после commit);
 - `DEFAULT_NOTIFICATION_TTL_SECONDS=60` — TTL уведомления по умолчанию;
 - `SMS_FALLBACK_DELAY_SECONDS=30` — задержка SMS-fallback, если правило
   не задаёт `delay_seconds` явно;
