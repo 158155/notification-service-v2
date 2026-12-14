@@ -1,48 +1,16 @@
 from __future__ import annotations
 
 import json
-import math
-from datetime import UTC, datetime
-from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx2
 
 from ns.config import Settings, get_settings
-from ns.gateways.base import GatewayResult
+from ns.gateways.base import GatewayResult, parse_retry_after
 
 # Постоянные ошибки fcm: невалидный токен, неправильный формат токена
 # повторы не делаем, воркер на retryable=False гасит устройство (consumers/base.py)
 _PERMANENT_ERROR_CODES = frozenset({"INVALID_ARGUMENT", "UNREGISTERED", "SENDER_ID_MISMATCH"})
-
-
-def _parse_retry_after(value: str | None) -> float | None:
-    """Retry-After: delta-seconds или HTTP-date (RFC 9110).
-
-    None — заголовка нет, он нечитаем, отрицательный/нечисловой,
-    либо дата уже прошла.
-    """
-    if not value:
-        return None
-
-    try:
-        seconds = float(value)
-    except ValueError:
-        pass
-    else:
-        if math.isfinite(seconds) and seconds >= 0:
-            return seconds
-        return None
-
-    try:
-        retry_at = parsedate_to_datetime(value)
-    except (TypeError, ValueError):
-        return None
-    if retry_at.tzinfo is None:
-        retry_at = retry_at.replace(tzinfo=UTC)
-
-    seconds = (retry_at - datetime.now(UTC)).total_seconds()
-    return seconds if seconds > 0 else None
 
 
 def _as_data_value(value: Any) -> str:
@@ -106,11 +74,13 @@ class FcmGateway:
         error_code = details[0].get("errorCode", status) if details else status
         message = error.get("message", response.text[:200])
         retryable = error_code not in _PERMANENT_ERROR_CODES
-        retry_after = _parse_retry_after(response.headers.get("Retry-After")) if retryable else None
+        retry_after = parse_retry_after(response.headers.get("Retry-After")) if retryable else None
         return GatewayResult(
             ok=False,
             error=f"fcm HTTP {response.status_code} {error_code}: {message}",
             retryable=retryable,
+            # Постоянная ошибка FCM гасит токен устройства
+            device_invalid=(not retryable),
             retry_after_seconds=retry_after,
             retry_after_overrides_config=(retry_after is not None and response.status_code == 429),
         )

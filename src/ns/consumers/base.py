@@ -229,15 +229,16 @@ class ChannelWorker:
                 provider_message_id=result.provider_message_id,
             )
         elif not result.retryable:
-            # Постоянная ошибка (невалидный push-токен): терминальный failed.
-            # Токен больше не годится — гасим устройство, чтобы fanout
-            # следующих уведомлений его больше не выбирал.
+            # Постоянная ошибка: терминальный failed без повтора. Устройство
+            # гасим только если шлюз сказал, что невалиден сам токен
+            # (device_invalid); ошибка конфига/payload/авторизации устройство
+            # не компрометирует.
             outcome = "failed_permanent"
             await repo.mark_failed(
                 delivery.id,
                 last_error=error,
             )
-            if delivery.device_id is not None:
+            if delivery.device_id is not None and result.device_invalid:
                 deactivated = await DeviceRepository(session).deactivate(
                     delivery.device_id,
                 )
@@ -279,5 +280,6 @@ class ChannelWorker:
             attempts=delivery.attempts,
             retry_after_seconds=result.retry_after_seconds,
             retry_after_overrides_config=result.retry_after_overrides_config,
+            device_invalid=result.device_invalid,
             retry_delay_seconds=delay,
         )
