@@ -227,13 +227,37 @@ async def _try_get(rabbit_url: str, queue_name: str, *, requeue: bool) -> str | 
 
 
 class _InvalidTokenGateway:
+    """Постоянная ошибка из-за токена: устройство должно быть деактивировано."""
+
     async def send(
         self,
         *,
         recipient: str | None,
         payload: dict,
     ) -> GatewayResult:
-        return GatewayResult(ok=False, error="invalid token", retryable=False)
+        return GatewayResult(
+            ok=False,
+            error="invalid token",
+            retryable=False,
+            device_invalid=True,
+        )
+
+
+class _BrokenConfigGateway:
+    """Постоянная ошибка не из-за токена: устройство должно остаться активным."""
+
+    async def send(
+        self,
+        *,
+        recipient: str | None,
+        payload: dict,
+    ) -> GatewayResult:
+        return GatewayResult(
+            ok=False,
+            error="invalid payload",
+            retryable=False,
+            device_invalid=False,
+        )
 
 
 class _FakeFcmGateway:
@@ -458,6 +482,46 @@ async def test_nonretryable_failure_deactivates_device(infra: Infra) -> None:
         refreshed = await _get_device(sf, device.id)
         assert refreshed is not None
         assert refreshed.is_active is False
+
+
+async def test_permanent_failure_without_device_invalid_keeps_device_active(
+    infra: Infra,
+) -> None:
+    async with _db(infra) as sf:
+        device = await _seed_device(
+            sf, user_id=2006, platform=DevicePlatform.ANDROID, token="cfg-broken-token"
+        )
+        notification = await _seed_notification(sf, user_id=2006, event_type="order_shipped")
+
+        async with sf() as session:
+            created = await DeliveryRepository(session).insert_for_fanout(
+                notification.id,
+                [DeliverySpec(channel=DeliveryChannel.PUSH_ANDROID, device_id=device.id)],
+                ack_token_ttl_seconds=172800,
+            )
+            await session.commit()
+            delivery_id = created[0].id
+
+        worker = ChannelWorker(
+            DeliveryChannel.PUSH_ANDROID,
+            _BrokenConfigGateway(),
+            _fast_settings(),
+        )
+        async with sf() as session:
+            processed = await worker.process_due(session)
+        assert processed == 1
+
+        async with sf() as session:
+            delivery = await session.get(NotificationDelivery, delivery_id)
+            assert delivery is not None
+            assert delivery.status is DeliveryStatus.FAILED
+            assert delivery.attempts == 1
+            assert delivery.last_error == "invalid payload"
+
+        # Ошибка конфига/payload не компрометирует устройство.
+        refreshed = await _get_device(sf, device.id)
+        assert refreshed is not None
+        assert refreshed.is_active is True
 
 
 async def test_reaper_closes_expired_notification(infra: Infra) -> None:
