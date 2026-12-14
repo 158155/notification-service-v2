@@ -108,7 +108,7 @@ def create_consumer_app(
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         for gateway in gateways.values():
-            if isinstance(gateway, FcmGateway):
+            if isinstance(gateway, (FcmGateway, ApnsGateway)):
                 await gateway.aclose()
         # Тот же цикл, где создавались соединения пула: dispose без шума
         # про «Event loop is closed».

@@ -39,10 +39,24 @@ RabbitMQ (FastStream), structlog. Управление зависимостям�
 - `SMS_FALLBACK_DELAY_SECONDS=30` — задержка SMS-fallback, если правило
   не задаёт `delay_seconds` явно;
 - `ACK_TOKEN_TTL_SECONDS=172800` — срок жизни `ack_token` в push-payload;
-- `GATEWAY_APNS_ERROR_RATE` / `GATEWAY_SMS_ERROR_RATE` (по умолчанию 0.001) —
-  доля ошибок у заглушек APNs/SMS;
+- `GATEWAY_SMS_ERROR_RATE` (по умолчанию 0.001) — доля ошибок у SMS-заглушки;
 - `GATEWAY_FCM_BASE_URL`, `GATEWAY_FCM_PROJECT_ID`, `GATEWAY_FCM_AUTH_TOKEN`,
-  `GATEWAY_FCM_TIMEOUT_SECONDS` — подключение к мок-серверу FCM HTTP v1.
+  `GATEWAY_FCM_TIMEOUT_SECONDS` — подключение к мок-серверу FCM HTTP v1;
+- `GATEWAY_APNS_BASE_URL` (по умолчанию `http://192.168.101.10:8083`),
+  `GATEWAY_APNS_AUTH_TOKEN`, `GATEWAY_APNS_TOPIC`, `GATEWAY_APNS_PUSH_TYPE`,
+  `GATEWAY_APNS_TIMEOUT_SECONDS`, `GATEWAY_APNS_PAYLOAD_LIMIT`,
+  `GATEWAY_APNS_VOIP_PAYLOAD_LIMIT` — подключение к мок-серверу APNs.
+
+### Токены шлюзов (ограничение MVP)
+
+Получение и refresh токенов провайдеров **не реализованы** — ни для FCM, ни
+для APNs. `GATEWAY_FCM_AUTH_TOKEN` и `GATEWAY_APNS_AUTH_TOKEN` статичны и
+задаются через окружение. Мок-серверы не проверяют подлинность: FCM — только
+наличие `Authorization: Bearer <token>`, APNs — формат JWT из трёх непустых
+частей через точку (подпись не проверяется).
+
+Для прода потребуется реальная авторизация и её обновление: FCM — OAuth2
+service account, APNs — JWT ES256, подписанный ключом `.p8`.
 
 ## Схема БД
 

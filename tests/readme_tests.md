@@ -3,7 +3,7 @@
 ## Как запускать
 
 ```bash
-uv run pytest tests/ -v          # весь прогон (90 тестов)
+uv run pytest tests/ -v          # весь прогон (115 тестов)
 uv run pytest tests/test_gateway.py tests/test_retry_policy.py -v   # юнит-тесты без инфраструктуры
 ```
 
@@ -13,8 +13,9 @@ E2E-тестам нужен Docker: `conftest.py` поднимает три ко
 Юнит-тесты (`test_gateway.py`, `test_retry_policy.py`) не ходят ни в БД,
 ни в брокер, ни в сеть.
 
-Мок-шлюз FCM (192.168.101.10:8082) в тестах **не участвует**: e2e подменяет
-FCM фейком, юнит-тесты используют `httpx2.MockTransport`.
+Мок-шлюзы FCM (192.168.101.10:8082) и APNs (192.168.101.10:8083) в тестах
+**не участвуют**: e2e подменяет FCM фейком, для APNs iOS-доставки в e2e не
+отправляются; юнит-тесты используют `httpx2.MockTransport`.
 
 ---
 
@@ -25,7 +26,8 @@ FCM фейком, юнит-тесты используют `httpx2.MockTransport
 - поднимает контейнеры PG/Redis/RabbitMQ, ждёт management API;
 - выставляет DSN контейнеров в переменные окружения (они сильнее `.env`)
   и сбрасывает кэш `get_settings()`;
-- обнуляет error_rate заглушек APNs/SMS — e2e детерминирован;
+- обнуляет error_rate SMS-заглушки — e2e детерминирован (APNs — HTTP-шлюз,
+  его случайные ставки живут в моке, а не в настройках приложения);
 - накатывает `alembic upgrade head` (не `create_all`) и объявляет топологию.
 
 Отдаёт тестам `Infra` с DSN и URL «мёртвого» брокера (закрытый порт 59999 —
@@ -53,21 +55,23 @@ management API запаздывает ~5 с), сообщения читаютс�
 | `test_post_with_dead_broker_returns_503_after_commit` | порядок «коммит до publish» | строка уже в БД, publish упал → 503; повтор с тем же ключом вернёт строку и перепубликует |
 | `test_dead_broker_publish_exception_type` | тип исключения publish в мёртвый брокер | фиксирует тип для маппинга в 503 (печатается в вывод), ошибка обязана быть |
 
-## test_consumers_e2e.py — consumer-процесс (19 тестов)
+## test_consumers_e2e.py — consumer-процесс (20 тестов)
 
 Полный конвейер без API: приложение поднимается в порядке run()
 (lifespan → start → stop), ingest публикуется внешним подключением.
 Задача: fanout → claim → отправка → результат, ретраи, парковка, reaper.
 Ретраи планирует БД (`next_attempt_at`), исход проверяется опросом БД.
 FCM подменяется детерминированным фейком (`_FakeFcmGateway`) через
-`gateway_overrides` — в сеть тесты не ходят; APNs/SMS — заглушки.
+`gateway_overrides` — в сеть тесты не ходят; SMS — заглушка, APNs — HTTP-шлюз,
+но iOS-доставки в этих сценариях не отправляются.
 
 | Тест | Что проверяется | Ожидаемое поведение |
 |---|---|---|
 | `test_full_pipeline_happy_path` | сквозной конвейер + double-publish self-heal | двойная публикация не двоит доставки; 2 успешные доставки (android+sms) в PROVIDER_ACCEPTED, attempts=1; push_ios сохранён как `skipped`/`no_device` |
 | `test_ingest_unknown_event_parks` | событие вне routing_rules | сообщение уходит в `parking.undeliverable` (DLX), уведомление остаётся PENDING, доставок нет |
 | `test_retry_exhaustion_marks_failed` | исчерпание ретраев | FCM-фейк и SMS-заглушка всегда ошибаются (retryable); после 3 попыток обе реальные доставки FAILED, skipped push_ios не участвует; родитель не трогается (закрытие — работа reaper'а) |
-| `test_nonretryable_failure_deactivates_device` | постоянная ошибка шлюза | `retryable=False` → доставка FAILED без повтора, устройство деактивировано (`is_active=false`) |
+| `test_nonretryable_failure_deactivates_device` | постоянная ошибка токена | `retryable=False, device_invalid=True` → доставка FAILED без повтора, устройство деактивировано (`is_active=false`) |
+| `test_permanent_failure_without_device_invalid_keeps_device_active` | постоянная ошибка не из-за токена | `retryable=False, device_invalid=False` → доставка FAILED, устройство остаётся активным |
 | `test_reaper_closes_expired_notification` | TTL-закрытие | уведомление с ttl=1 без публикаций протухает; reaper переводит его в FAILED |
 | `test_push_payload_contains_ack_token` | ack_token в payload push | push-payload содержит 64-hex `ack_token`; в SMS-payload его нет (подтверждения у SMS нет) |
 | `test_fallback_skipped_when_push_acked` | send-time guard fallback | push уже `client_acked`, fallback due → SMS-доставка `skipped`, SMS-шлюз не вызывался |
@@ -113,12 +117,14 @@ E2E-тесты новых роутов поверх общего `infra`: `PUT /
 | `test_put_device_preserves_push_enabled_when_omitted` | повтор без поля | сохранённое `false` не сбрасывается |
 | `test_put_device_updates_push_enabled` | повтор с `true` | значение меняется на `true` |
 
-## test_gateway.py — FcmGateway, юнит (20 тестов)
+## test_gateway.py — FcmGateway и ApnsGateway, юнит (44 теста)
 
-Маппинг протокола FCM HTTP v1 в `GatewayResult` без сети:
-`httpx2.MockTransport` перехватывает запросы. Контракт мока подтверждён
-живыми запросами (см. known_issues.md, запись «FCM-шлюз: только token…»).
-DSN в настройках фиктивные — подключения не создаются.
+Маппинг протоколов FCM HTTP v1 и APNs в `GatewayResult` без сети:
+`httpx2.MockTransport` перехватывает запросы. Контракты моков подтверждены
+живыми запросами (см. known_issues.md, записи «FCM-шлюз: только token…»
+и «APNs-шлюз и мок»). DSN в настройках фиктивные — подключения не создаются.
+APNs-тесты используют `_apns_gateway_with`/`_apns_error_gateway`; ключевое
+отличие от FCM — `device_invalid` (только `BadDeviceToken`/`Unregistered`).
 
 | Тест | Что проверяется | Ожидаемое поведение |
 |---|---|---|
@@ -137,6 +143,27 @@ DSN в настройках фиктивные — подключения не �
 | `test_retry_after_past_http_date_is_none` | дата в прошлом | None/False |
 | `test_retry_after_on_503_does_not_override_config` | 503 + `Retry-After: 1` | hint=1.0, флаг False (конфиг как пол) |
 | `test_retry_after_ignored_for_permanent_error` | 400 + `Retry-After: 1` | hint None, флаг False |
+
+### ApnsGateway
+
+| Тест | Что проверяется | Ожидаемое поведение |
+|---|---|---|
+| `test_apns_client_is_configured` | конфигурация HTTP-клиента | base_url мока; заголовки `Authorization: Bearer`, `apns-topic`, `apns-push-type` |
+| `test_apns_success_builds_request` | запрос и успех | URL `/3/device/{token}`, contentType `application/json`, валидный `apns-id`; тело: `aps.alert` из title/body, `mutable-content: 1`, `ack_token` и custom-ключи на корне; клиентский `aps` игнорируется; 200 → ok, provider_message_id = эхо `apns-id` |
+| `test_apns_without_title_body_has_empty_alert` | payload без title/body | `aps == {"mutable-content": 1}`, остальные ключи на корне |
+| `test_apns_non_string_alert_values_are_coerced` | title/body не str | значения приводятся к строке |
+| `test_apns_missing_recipient_is_permanent_without_http_call` | recipient=None | ok=False, retryable=False, HTTP-вызов не происходит |
+| `test_apns_invalid_token_reasons_set_device_invalid` (2 кейса) | 400 BadDeviceToken, 410 Unregistered | retryable=False, `device_invalid=True` (воркер деактивирует устройство) |
+| `test_apns_permanent_errors_do_not_invalidate_device` (6 кейсов) | BadRequest/MissingTopic/MissingPushType/PayloadEmpty/InvalidProviderToken/PayloadTooLarge | retryable=False, `device_invalid=False` |
+| `test_apns_404_is_permanent_without_device_invalidation` | токен со слэшем → 404 | retryable=False, `device_invalid=False` |
+| `test_apns_transient_errors_are_retryable` (3 кейса) | 429, 503, 500 | retryable=True, `device_invalid=False` |
+| `test_apns_retry_after_delta_seconds_is_mapped` | `Retry-After: 1` на 429 | hint=1.0, флаг True |
+| `test_apns_retry_after_on_503_does_not_override_config` | 503 + `Retry-After: 1` | hint=1.0, флаг False |
+| `test_apns_retry_after_http_date_is_mapped` | `Retry-After` как HTTP-date | значение в окне 8–10 с |
+| `test_apns_network_error_is_retryable` | ConnectError | retryable=True, текст содержит тип исключения |
+| `test_apns_non_json_error_body_5xx_is_retryable` | 502 HTML от прокси | не падаем, retryable=True |
+| `test_apns_oversized_payload_is_permanent_without_http_call` | payload > 4096 байт | retryable=False, HTTP-вызов не происходит |
+| `test_apns_voip_uses_larger_payload_limit` | push_type=voip | payload 4100 байт проходит (лимит 5120) |
 
 ## test_retry_policy.py — расчёт задержки, юнит (10 тестов)
 

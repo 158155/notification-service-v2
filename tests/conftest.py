@@ -105,12 +105,12 @@ def infra() -> Iterator[Infra]:
 
         # pydantic-settings: переменные окружения сильнее .env; кэш сбрасываем,
         # иначе приложения получат настройки из .env, а не от контейнеров.
-        # Шлюзы-заглушки без случайных ошибок: e2e должен быть детерминированным.
+        # SMS-заглушка без случайных ошибок: e2e должен быть детерминированным.
+        # APNs — уже HTTP-шлюз: в e2e iOS-устройства не отправляются.
         os.environ["POSTGRES_DSN"] = pg_dsn
         os.environ["REDIS_URL"] = redis_url
         os.environ["RABBITMQ_URL"] = rabbit_url
         os.environ["INTERNAL_API_SECRET"] = TEST_SECRET
-        os.environ["GATEWAY_APNS_ERROR_RATE"] = "0"
         os.environ["GATEWAY_SMS_ERROR_RATE"] = "0"
         get_settings.cache_clear()
 

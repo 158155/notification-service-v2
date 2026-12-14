@@ -890,3 +890,53 @@ commit'ом результата, строка останется в `sending`; 
 3. Per-client API-ключи с квотами вместо одного общего секрета.
 
 Для MVP достаточно п. 1 + п. 2 на уровне прокси.
+
+---
+
+## APNs-шлюз и мок — решено
+
+- **Дата фиксации:** 2026-12-10
+- **Статус:** решено, 2026-12-10 (ветка `feature/apns-mock-server`)
+- **Зона:** `src/ns/gateways/apns.py`, `src/ns/gateways/base.py`,
+  `src/ns/config.py`, `src/ns/consumers/base.py::_apply_result`
+- **Связано с:** план `apns-mock-plan.md`, мок `http://192.168.101.10:8083`
+
+### Суть
+
+`ApnsGateway` был `StubGateway`: не формировал `aps`, не ставил
+`mutable-content: 1`, не различал невалидный токен и ошибку конфига. NSE и
+`ack_token` на iOS нельзя было проверить.
+
+### Контракт мока (проверено живыми запросами)
+
+- `POST /3/device/{token}`; успех — `200`, пустое тело + `apns-id`.
+- Порядок: `apns-id` → auth (`Bearer`, JWT из 3 непустых частей) →
+  `apns-topic`/`apns-push-type` → тело → схема (обязательный `aps`) →
+  `response_delay_ms` → детерминированные токены → вероятностные фолты → 200.
+- `invalid` → 400 `BadDeviceToken`; `dead`/`expired` → 410 `Unregistered`.
+- `429`/`503` (+`Retry-After: 1`), 5xx — временные.
+- Лимит тела по сырым байтам: 4096, 5120 при `apns-push-type=voip`.
+
+### Решение
+
+- Токен/устройство деактивируется только при `BadDeviceToken`/`Unregistered`:
+  в `GatewayResult` добавлен `device_invalid`, `_apply_result` проверяет его.
+- FCM выставляет `device_invalid=True` для прежних permanent-кодов — поведение
+  e2e не изменилось.
+- Остальные постоянные ответы APNs (BadRequest, MissingTopic, MissingPushType,
+  PayloadEmpty, InvalidProviderToken, PayloadTooLarge, 404) закрывают доставку,
+  но устройство оставляют активным.
+- `Retry-After` разбирается общим `parse_retry_after` из `base.py`.
+
+### Замечания
+
+- На запущенном `:8083` ненулевые `APNS_MOCK_ERROR_RATE_*`: на валидных
+  токенах возможны случайные 400/410/429/503. Детерминированные тесты — через
+  `httpx2.MockTransport` (юнит) или обнуление ставок на моке.
+- Токен со слэшем (`%2F`) → `404 Not Found`: ASGI декодирует `%2F` до роутинга.
+  Трактуется как permanent без деактивации устройства.
+- Мок HTTP/1.1 без TLS: `http2=True` в клиенте включать нельзя.
+
+### Проверка
+
+`uv run pytest tests/ -q` — 115 passed; `uv run mypy .`, `uvx ruff check .` — OK.
